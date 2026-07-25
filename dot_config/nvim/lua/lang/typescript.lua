@@ -43,9 +43,10 @@ registry.dap_setup(function(context)
   local dap = require 'dap'
   local dap_utils = require 'dap.utils'
   local js_debug_adapter = context.mason_package_path('js-debug-adapter', 'js-debug/src/dapDebugServer.js')
+  local function project_root() return js_project.root(0) or vim.fn.getcwd() end
 
   if js_debug_adapter then
-    dap.adapters['pwa-node'] = {
+    local adapter = {
       type = 'server',
       host = 'localhost',
       port = '${port}',
@@ -54,11 +55,15 @@ registry.dap_setup(function(context)
         args = { js_debug_adapter, '${port}' },
       },
     }
+    dap.adapters['pwa-node'] = adapter
+    dap.adapters['pwa-chrome'] = vim.deepcopy(adapter)
   elseif vim.fn.executable 'js-debug-adapter' == 1 then
-    dap.adapters['pwa-node'] = {
+    local adapter = {
       type = 'executable',
       command = 'js-debug-adapter',
     }
+    dap.adapters['pwa-node'] = adapter
+    dap.adapters['pwa-chrome'] = vim.deepcopy(adapter)
   end
 
   local node_configurations = {
@@ -67,7 +72,7 @@ registry.dap_setup(function(context)
       request = 'launch',
       name = 'Launch current file with Node',
       program = '${file}',
-      cwd = '${workspaceFolder}',
+      cwd = project_root,
       console = 'integratedTerminal',
       internalConsoleOptions = 'neverOpen',
       sourceMaps = true,
@@ -77,77 +82,105 @@ registry.dap_setup(function(context)
       request = 'attach',
       name = 'Attach to Node process',
       processId = dap_utils.pick_process,
-      cwd = '${workspaceFolder}',
+      cwd = project_root,
       internalConsoleOptions = 'neverOpen',
       sourceMaps = true,
     },
   }
 
-  local typescript_configurations = vim.deepcopy(node_configurations)
-  table.insert(typescript_configurations, 1, {
-    type = 'pwa-node',
-    request = 'launch',
-    name = 'Launch current file with Bun',
-    runtimeExecutable = 'bun',
-    runtimeArgs = { 'run' },
-    program = '${file}',
-    cwd = '${workspaceFolder}',
-    console = 'integratedTerminal',
-    internalConsoleOptions = 'neverOpen',
-    sourceMaps = true,
-  })
-  table.insert(typescript_configurations, 2, {
-    type = 'pwa-node',
-    request = 'launch',
-    name = 'Launch current file with tsx',
-    runtimeExecutable = context.local_or_global_command 'tsx',
-    program = '${file}',
-    cwd = '${workspaceFolder}',
-    console = 'integratedTerminal',
-    internalConsoleOptions = 'neverOpen',
-    sourceMaps = true,
-  })
-  table.insert(typescript_configurations, 3, {
-    type = 'pwa-node',
-    request = 'launch',
-    name = 'Launch current file with ts-node',
-    runtimeExecutable = context.local_or_global_command 'ts-node',
-    program = '${file}',
-    cwd = '${workspaceFolder}',
-    console = 'integratedTerminal',
-    internalConsoleOptions = 'neverOpen',
-    sourceMaps = true,
-  })
-  table.insert(typescript_configurations, {
-    type = 'pwa-node',
-    request = 'launch',
-    name = 'Launch current file with Deno',
-    runtimeExecutable = 'deno',
-    runtimeArgs = { 'run', '-A', '--inspect-brk' },
-    runtimeVersion = 'deno',
-    program = '${file}',
-    cwd = '${workspaceFolder}',
-    console = 'integratedTerminal',
-    internalConsoleOptions = 'neverOpen',
-    sourceMaps = true,
-  })
-  table.insert(typescript_configurations, {
-    type = 'pwa-node',
-    request = 'attach',
-    name = 'Attach to Deno process',
-    address = '127.0.0.1',
-    port = 9229,
-    cwd = '${workspaceFolder}',
-    internalConsoleOptions = 'neverOpen',
-    sourceMaps = true,
-  })
+  local runtime_configurations = {
+    {
+      type = 'pwa-node',
+      request = 'launch',
+      name = 'Launch current file with Bun (experimental)',
+      runtimeExecutable = 'bun',
+      runtimeArgs = { 'run' },
+      program = '${file}',
+      cwd = project_root,
+      console = 'integratedTerminal',
+      internalConsoleOptions = 'neverOpen',
+      sourceMaps = true,
+    },
+    {
+      type = 'pwa-node',
+      request = 'launch',
+      name = 'Launch current file with tsx',
+      runtimeExecutable = context.local_or_global_command 'tsx',
+      program = '${file}',
+      cwd = project_root,
+      console = 'integratedTerminal',
+      internalConsoleOptions = 'neverOpen',
+      sourceMaps = true,
+    },
+    {
+      type = 'pwa-node',
+      request = 'launch',
+      name = 'Launch current file with ts-node',
+      runtimeExecutable = context.local_or_global_command 'ts-node',
+      program = '${file}',
+      cwd = project_root,
+      console = 'integratedTerminal',
+      internalConsoleOptions = 'neverOpen',
+      sourceMaps = true,
+    },
+    {
+      type = 'pwa-node',
+      request = 'launch',
+      name = 'Launch current file with Deno',
+      runtimeExecutable = 'deno',
+      runtimeArgs = { 'run', '-A', '--inspect-brk' },
+      runtimeVersion = 'deno',
+      program = '${file}',
+      cwd = project_root,
+      console = 'integratedTerminal',
+      internalConsoleOptions = 'neverOpen',
+      sourceMaps = true,
+    },
+    {
+      type = 'pwa-node',
+      request = 'attach',
+      name = 'Attach to Deno process',
+      address = '127.0.0.1',
+      port = 9229,
+      cwd = project_root,
+      internalConsoleOptions = 'neverOpen',
+      sourceMaps = true,
+    },
+  }
+
+  local browser_configurations = {
+    {
+      type = 'pwa-chrome',
+      request = 'launch',
+      name = 'Launch Vite in Chrome',
+      url = vim.env.VITE_URL or 'http://localhost:5173',
+      cwd = project_root,
+      webRoot = project_root,
+      sourceMaps = true,
+    },
+    {
+      type = 'pwa-chrome',
+      request = 'attach',
+      name = 'Attach to Chrome',
+      port = 9222,
+      cwd = project_root,
+      webRoot = project_root,
+      sourceMaps = true,
+    },
+  }
 
   for _, language in ipairs { 'javascript', 'javascriptreact' } do
-    dap.configurations[language] = node_configurations
+    dap.configurations[language] = vim.deepcopy(node_configurations)
+    vim.list_extend(dap.configurations[language], vim.deepcopy(runtime_configurations))
   end
 
   for _, language in ipairs { 'typescript', 'typescriptreact' } do
-    dap.configurations[language] = typescript_configurations
+    dap.configurations[language] = vim.deepcopy(node_configurations)
+    vim.list_extend(dap.configurations[language], vim.deepcopy(runtime_configurations))
+  end
+
+  for _, language in ipairs { 'javascriptreact', 'typescriptreact' } do
+    vim.list_extend(dap.configurations[language], vim.deepcopy(browser_configurations))
   end
 end)
 
@@ -156,28 +189,24 @@ registry.test_dependency 'neotest_vitest'
 registry.test_dependency 'neotest_bun'
 registry.test_dependency 'neotest_deno'
 
-local deno_markers = { 'deno.lock', 'deno.json', 'deno.jsonc', 'import_map.json' }
-local bun_markers = { 'bun.lock', 'bun.lockb', 'bunfig.toml' }
-local vitest_markers = {
-  'vitest.config.ts',
-  'vitest.config.js',
-  'vitest.config.mts',
-  'vite.config.ts',
-  'vite.config.js',
-}
-local jest_markers = {
-  'jest.config.js',
-  'jest.config.ts',
-  'jest.config.mjs',
-  'jest.config.cjs',
-}
+local deno_markers = js_project.markers.deno
+local bun_markers = js_project.markers.bun
+local vitest_markers = vim.list_extend(vim.deepcopy(js_project.markers.vitest), js_project.markers.vite)
+local jest_markers = js_project.markers.jest
 local js_markers = vim.list_extend(vim.list_extend(vim.list_extend({}, deno_markers), bun_markers), vim.list_extend(vim.deepcopy(jest_markers), vitest_markers))
 
 registry.test_adapter(function(context)
   if not context.has_marker(jest_markers) then return nil end
   return context.guarded_adapter(
     require 'neotest-jest' {
-      jestCommand = 'npm test --',
+      jestCommand = function()
+        local root = context.nearest_root(context.current_path(), jest_markers)
+        local manager = js_project.package_manager(root)
+        if manager == 'pnpm' then return 'pnpm test --' end
+        if manager == 'bun' then return 'bun x jest' end
+        if manager == 'yarn' then return 'yarn test' end
+        return 'npm test --'
+      end,
       cwd = function(path) return context.nearest_root(path or context.current_path(), jest_markers) or vim.fn.getcwd() end,
     },
     jest_markers
