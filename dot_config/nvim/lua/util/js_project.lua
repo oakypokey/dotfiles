@@ -29,17 +29,18 @@ function M.find_path(path)
 
   local stat = vim.uv.fs_stat(path)
   local dir = normalize(stat and stat.type == 'directory' and path or vim.fs.dirname(path))
+  local node_root
   while dir do
-    -- Deno owns a directory even when it also contains Node project markers.
+    -- A Deno marker owns its entire subtree, including nested Node markers.
     if M.has_marker(dir, M.markers.deno) then return { kind = 'deno', root = dir } end
-    if M.has_marker(dir, M.markers.node) then return { kind = 'node', root = dir } end
+    if not node_root and M.has_marker(dir, M.markers.node) then node_root = dir end
 
     local parent = normalize(vim.fs.dirname(dir))
-    if not parent or parent == dir then return nil end
+    if not parent or parent == dir then break end
     dir = parent
   end
 
-  return nil
+  return node_root and { kind = 'node', root = node_root } or nil
 end
 
 function M.find(bufnr) return M.find_path(vim.api.nvim_buf_get_name(bufnr)) end
