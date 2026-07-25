@@ -71,7 +71,7 @@ function M.stop()
   for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_valid(bufnr) and vim.bo[bufnr].buftype == 'terminal' then
       local name = vim.api.nvim_buf_get_name(bufnr):lower()
-      if name:match('claude') then pcall(vim.api.nvim_buf_delete, bufnr, { force = true }) end
+      if name:match 'claude' then pcall(vim.api.nvim_buf_delete, bufnr, { force = true }) end
     end
   end
 end
