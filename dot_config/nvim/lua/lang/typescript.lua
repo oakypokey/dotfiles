@@ -34,6 +34,7 @@ registry.lsp_server('denols', {
     on_dir(project.root)
   end,
   reuse_client = reuse_same_root 'denols',
+  single_file_support = false,
 })
 
 registry.treesitter { 'javascript', 'typescript', 'tsx' }
