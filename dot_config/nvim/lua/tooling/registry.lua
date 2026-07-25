@@ -2,7 +2,7 @@ local repo = require 'tooling.repos'
 
 local M = {
   mason = { tools = {} },
-  lsp = { servers = {}, code_actions = {} },
+  lsp = { servers = {}, manual_start = {}, code_actions = {} },
   dap = { dependencies = {}, handlers = {}, setup = {} },
   lint = { linters_by_ft = {} },
   formatting = { formatters_by_ft = {}, format_on_save = {} },
@@ -32,6 +32,8 @@ function M.lsp_server(name, config)
   config = vim.deepcopy(config or {})
   M.mason_tool(config.mason or name)
   config.mason = nil
+  M.lsp.manual_start[name] = config.manual_start or nil
+  config.manual_start = nil
   M.lsp.servers[name] = config
 end
 

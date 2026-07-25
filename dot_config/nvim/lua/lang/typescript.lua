@@ -7,10 +7,40 @@ local function reuse_same_root(name)
   return function(client, config) return client.name == name and js_project.same_root(client.root_dir, config.root_dir) end
 end
 
+local function start_js_lsp(bufnr)
+  if not vim.api.nvim_buf_is_valid(bufnr) or not vim.tbl_contains(filetypes, vim.bo[bufnr].filetype) then return end
+
+  local project = js_project.find(bufnr)
+  if not project then return end
+
+  local server = project.kind == 'deno' and 'denols' or 'vtsls'
+  local config = vim.lsp.config[server]
+  if not config then return end
+
+  config = vim.deepcopy(config)
+  config.name = server
+  config.root_dir = project.root
+  config.reuse_client = reuse_same_root(server)
+  vim.lsp.start(config, { bufnr = bufnr })
+end
+
+local js_lsp_group = vim.api.nvim_create_augroup('js-project-lsp', { clear = true })
+vim.api.nvim_create_autocmd({ 'FileType', 'BufEnter' }, {
+  group = js_lsp_group,
+  callback = function(event) vim.schedule(function() start_js_lsp(event.buf) end) end,
+})
+
+vim.schedule(function()
+  for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
+    start_js_lsp(bufnr)
+  end
+end)
+
 registry.lsp_server('vtsls', {
   mason = 'vtsls',
   cmd = { 'vtsls', '--stdio' },
   filetypes = filetypes,
+  manual_start = true,
   workspace_required = true,
   root_dir = function(bufnr, on_dir)
     local project = js_project.find(bufnr)
@@ -26,6 +56,7 @@ registry.lsp_server('denols', {
   mason = 'deno',
   cmd = { 'deno', 'lsp' },
   filetypes = filetypes,
+  manual_start = true,
   workspace_required = true,
   root_dir = function(bufnr, on_dir)
     local project = js_project.find(bufnr)
