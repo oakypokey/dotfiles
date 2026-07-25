@@ -7,9 +7,9 @@ local function reuse_same_root(name)
   return function(client, config) return client.name == name and js_project.same_root(client.root_dir, config.root_dir) end
 end
 
-registry.lsp_server('ts_ls', {
-  mason = 'typescript-language-server',
-  cmd = { 'typescript-language-server', '--stdio' },
+registry.lsp_server('vtsls', {
+  mason = 'vtsls',
+  cmd = { 'vtsls', '--stdio' },
   filetypes = filetypes,
   workspace_required = true,
   root_dir = function(bufnr, on_dir)
@@ -18,7 +18,7 @@ registry.lsp_server('ts_ls', {
 
     on_dir(project.root)
   end,
-  reuse_client = reuse_same_root 'ts_ls',
+  reuse_client = reuse_same_root 'vtsls',
   single_file_support = false,
 })
 

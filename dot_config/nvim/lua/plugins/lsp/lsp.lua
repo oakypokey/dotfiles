@@ -47,7 +47,7 @@ local function setup_lsp_attach()
 
       local client = vim.lsp.get_client_by_id(event.data.client_id)
       local project = js_project.find(event.buf)
-      if client and client.name == 'ts_ls' and project and project.kind == 'deno' then
+      if client and client.name == 'vtsls' and project and project.kind == 'deno' then
         vim.lsp.buf_detach_client(event.buf, client.id)
         return
       end
