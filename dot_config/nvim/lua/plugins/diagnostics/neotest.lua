@@ -142,6 +142,31 @@ local function build_adapters()
   return adapters
 end
 
+local function add_treesitter_to_subprocess()
+  pcall(vim.cmd, 'ZPack load nvim-treesitter')
+  local treesitter = vim.api.nvim_get_runtime_file('lua/nvim-treesitter/init.lua', false)[1]
+  local treesitter_root = treesitter and vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(treesitter)))
+  local subprocess = require('neotest.lib').subprocess
+  local add_paths_to_rtp = subprocess.add_paths_to_rtp
+
+  subprocess.add_paths_to_rtp = function(paths)
+    local roots = {}
+
+    for _, path in ipairs(paths) do
+      if type(path) == 'function' then
+        local ok, root = pcall(subprocess.resolve_plugin_root, path)
+        path = ok and root or nil
+      end
+
+      if type(path) == 'string' and not vim.tbl_contains(roots, path) then table.insert(roots, path) end
+    end
+
+    -- Neotest's clean child needs Treesitter's filetype-to-parser mappings.
+    if treesitter_root and not vim.tbl_contains(roots, treesitter_root) then table.insert(roots, treesitter_root) end
+    return add_paths_to_rtp(roots)
+  end
+end
+
 local function run_all_tests()
   local args = run_root_args(current_path())
 
@@ -232,6 +257,7 @@ return repo.spec('testing', {
       },
     }
 
+    add_treesitter_to_subprocess()
     require('neotest').setup {
       adapters = build_adapters(),
       discovery = {

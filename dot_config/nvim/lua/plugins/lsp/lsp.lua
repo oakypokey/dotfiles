@@ -47,8 +47,10 @@ local function setup_lsp_attach()
 
       local client = vim.lsp.get_client_by_id(event.data.client_id)
       local project = js_project.find(event.buf)
-      if client and client.name == 'ts_ls' and project and project.kind == 'deno' then
+      if client and client.name == 'vtsls' and project and project.kind == 'deno' then
+        -- Manual JS LSP startup prevents this; keep this as a regression safety net.
         vim.lsp.buf_detach_client(event.buf, client.id)
+        vim.diagnostic.reset(vim.lsp.diagnostic.get_namespace(client.id), event.buf)
         return
       end
 
@@ -100,7 +102,7 @@ return repo.spec('lsp', {
 
     for name, server in pairs(registry.lsp.servers) do
       vim.lsp.config(name, server)
-      vim.lsp.enable(name)
+      if not registry.lsp.manual_start[name] then vim.lsp.enable(name) end
     end
   end,
 })

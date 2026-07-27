@@ -1,5 +1,28 @@
 local registry = require 'tooling.registry'
 
+local function dotnet_root()
+  local path = vim.api.nvim_buf_get_name(0)
+  if path == '' then return vim.fn.getcwd() end
+
+  local project = vim.fs.find(function(name) return name:match '%.csproj$' end, {
+    path = path,
+    upward = true,
+    type = 'file',
+  })[1]
+  if project then return vim.fs.dirname(project) end
+
+  local marker = vim.fs.find(
+    function(name) return name:match '%.sln$' or name == 'global.json' or name == 'Directory.Build.props' or name == 'Directory.Build.targets' end,
+    {
+      path = path,
+      upward = true,
+      type = 'file',
+    }
+  )[1]
+
+  return marker and vim.fs.dirname(marker) or vim.fn.getcwd()
+end
+
 registry.lsp_server('roslyn_ls', {
   filetypes = { 'cs' },
   mason = 'roslyn-language-server',
@@ -37,12 +60,26 @@ registry.dap_setup(function(context)
   dap.adapters.coreclr = netcoredbg_adapter
   dap.adapters.netcoredbg = netcoredbg_adapter
 
+  -- Netcoredbg advertises but rejects configurationDone on some releases.
+  dap.listeners.before.event_initialized['netcoredbg_configuration_done'] = function(session)
+    if session.config.type ~= 'coreclr' and session.config.type ~= 'netcoredbg' then return end
+    session.capabilities.supportsConfigurationDoneRequest = false
+  end
+
+  local dap_utils = require 'dap.utils'
   local dotnet_configurations = {
     {
       type = 'coreclr',
-      name = 'LAUNCH directly from nvim',
+      name = 'Launch: .NET application',
       request = 'launch',
       program = function() return require('dap-dll-autopicker').build_dll_path() end,
+      cwd = dotnet_root,
+    },
+    {
+      type = 'coreclr',
+      name = 'Attach: .NET process',
+      request = 'attach',
+      processId = dap_utils.pick_process,
     },
   }
 
