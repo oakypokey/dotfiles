@@ -27,7 +27,9 @@ end
 local js_lsp_group = vim.api.nvim_create_augroup('js-project-lsp', { clear = true })
 vim.api.nvim_create_autocmd({ 'FileType', 'BufEnter' }, {
   group = js_lsp_group,
-  callback = function(event) vim.schedule(function() start_js_lsp(event.buf) end) end,
+  callback = function(event)
+    vim.schedule(function() start_js_lsp(event.buf) end)
+  end,
 })
 
 vim.schedule(function()
@@ -75,7 +77,10 @@ registry.dap_setup(function(context)
   local dap = require 'dap'
   local dap_utils = require 'dap.utils'
   local js_debug_adapter = context.mason_package_path('js-debug-adapter', 'js-debug/src/dapDebugServer.js')
-  local function project_root() return js_project.root(0) or vim.fn.getcwd() end
+  local function project_root()
+    local project = js_project.find(0)
+    return project and project.root or vim.fn.getcwd()
+  end
 
   if js_debug_adapter then
     local adapter = {
@@ -102,7 +107,7 @@ registry.dap_setup(function(context)
     {
       type = 'pwa-node',
       request = 'launch',
-      name = 'Launch current file with Node',
+      name = 'Launch: current file with Node',
       program = '${file}',
       cwd = project_root,
       console = 'integratedTerminal',
@@ -112,7 +117,7 @@ registry.dap_setup(function(context)
     {
       type = 'pwa-node',
       request = 'attach',
-      name = 'Attach to Node process',
+      name = 'Attach: Node process',
       processId = dap_utils.pick_process,
       cwd = project_root,
       internalConsoleOptions = 'neverOpen',
@@ -124,7 +129,7 @@ registry.dap_setup(function(context)
     {
       type = 'pwa-node',
       request = 'launch',
-      name = 'Launch current file with Bun (experimental)',
+      name = 'Launch: current file with Bun (experimental)',
       runtimeExecutable = 'bun',
       runtimeArgs = { 'run' },
       program = '${file}',
@@ -136,8 +141,8 @@ registry.dap_setup(function(context)
     {
       type = 'pwa-node',
       request = 'launch',
-      name = 'Launch current file with tsx',
-      runtimeExecutable = context.local_or_global_command 'tsx',
+      name = 'Launch: current file with tsx',
+      runtimeExecutable = context.local_or_global_command('tsx', project_root),
       program = '${file}',
       cwd = project_root,
       console = 'integratedTerminal',
@@ -147,8 +152,8 @@ registry.dap_setup(function(context)
     {
       type = 'pwa-node',
       request = 'launch',
-      name = 'Launch current file with ts-node',
-      runtimeExecutable = context.local_or_global_command 'ts-node',
+      name = 'Launch: current file with ts-node',
+      runtimeExecutable = context.local_or_global_command('ts-node', project_root),
       program = '${file}',
       cwd = project_root,
       console = 'integratedTerminal',
@@ -158,7 +163,7 @@ registry.dap_setup(function(context)
     {
       type = 'pwa-node',
       request = 'launch',
-      name = 'Launch current file with Deno',
+      name = 'Launch: current file with Deno',
       runtimeExecutable = 'deno',
       runtimeArgs = { 'run', '-A', '--inspect-brk' },
       runtimeVersion = 'deno',
@@ -171,7 +176,7 @@ registry.dap_setup(function(context)
     {
       type = 'pwa-node',
       request = 'attach',
-      name = 'Attach to Deno process',
+      name = 'Attach: Deno inspector',
       address = '127.0.0.1',
       port = 9229,
       cwd = project_root,

@@ -126,29 +126,36 @@ return repo.spec('dap', {
       return vim.fs.joinpath(pkg:get_install_path(), path)
     end
 
-    local function local_or_global_command(command)
-      local local_command = vim.fs.joinpath('${workspaceFolder}', 'node_modules', '.bin', command)
-      if vim.fn.executable(local_command) == 1 then return local_command end
-      return command
+    local function local_or_global_command(command, root)
+      return function()
+        local project_root = type(root) == 'function' and root() or root or vim.fn.getcwd()
+        local local_command = vim.fs.joinpath(project_root, 'node_modules', '.bin', command)
+        return vim.fn.executable(local_command) == 1 and local_command or command
+      end
     end
 
     dapui.setup {
       expand_lines = true,
       controls = { enabled = false }, -- no extra play/step buttons
       floating = { border = 'rounded' },
-      -- Set dapui window
       render = {
         max_type_length = 60,
         max_value_lines = 200,
       },
-      -- Only one layout: just the "scopes" (variables) list at the bottom
       layouts = {
         {
           elements = {
-            { id = 'scopes', size = 1.0 }, -- 100% of this panel is scopes
+            { id = 'scopes', size = 1.0 },
           },
-          size = 15, -- height in lines (adjust to taste)
-          position = 'bottom', -- "left", "right", "top", "bottom"
+          size = 50,
+          position = 'right',
+        },
+        {
+          elements = {
+            { id = 'console', size = 1.0 },
+          },
+          size = 15,
+          position = 'bottom',
         },
       },
     }
