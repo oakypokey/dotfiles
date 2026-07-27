@@ -166,6 +166,41 @@ return repo.spec('dap', {
     dap.listeners.before.event_terminated['dapui_config'] = dapui.close
     dap.listeners.before.event_exited['dapui_config'] = dapui.close
 
+    local function notify_dap_error(session, request, err)
+      if not err then return end
+
+      local config = session.config
+      local adapter = config.name or config.type
+      local message = err.message or vim.inspect(err)
+      vim.notify(('DAP %s failed (%s): %s\nRun :DapShowLog for details.'):format(request, adapter, message), vim.log.levels.ERROR)
+    end
+
+    for _, request in ipairs {
+      'attach',
+      'configurationDone',
+      'continue',
+      'evaluate',
+      'initialize',
+      'launch',
+      'next',
+      'pause',
+      'scopes',
+      'setBreakpoints',
+      'setExceptionBreakpoints',
+      'stackTrace',
+      'stepIn',
+      'stepOut',
+      'variables',
+    } do
+      local name = request
+      dap.listeners.after[name]['dap_error_notify'] = function(session, err) notify_dap_error(session, name, err) end
+    end
+
+    dap.listeners.after.event_output['dap_error_notify'] = function(session, body)
+      if body.category ~= 'important' then return end
+      notify_dap_error(session, 'adapter output', { message = body.output })
+    end
+
     require('overseer').enable_dap()
 
     local context = {

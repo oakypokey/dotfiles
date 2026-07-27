@@ -60,6 +60,12 @@ registry.dap_setup(function(context)
   dap.adapters.coreclr = netcoredbg_adapter
   dap.adapters.netcoredbg = netcoredbg_adapter
 
+  -- Netcoredbg advertises but rejects configurationDone on some releases.
+  dap.listeners.before.event_initialized['netcoredbg_configuration_done'] = function(session)
+    if session.config.type ~= 'coreclr' and session.config.type ~= 'netcoredbg' then return end
+    session.capabilities.supportsConfigurationDoneRequest = false
+  end
+
   local dap_utils = require 'dap.utils'
   local dotnet_configurations = {
     {
