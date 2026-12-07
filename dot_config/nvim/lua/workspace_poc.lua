@@ -13,6 +13,7 @@ local viewport_buf
 local viewport_job
 local rows = {}
 local collapsed = {}
+local sidebar_collapsed = false
 
 local function tmux(args)
   local cmd = { 'tmux', '-L', socket_name }
@@ -78,8 +79,14 @@ end
 
 local function refresh()
   if not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then return end
-  local lines = { ' WORKSPACES', ' a add  w worktree', ' r refresh', '' }
-  rows = {}
+  rows = { [1] = { kind = 'toggle' } }
+  if sidebar_collapsed then
+    vim.bo[sidebar_buf].modifiable = true
+    vim.api.nvim_buf_set_lines(sidebar_buf, 0, -1, false, { ' ›' })
+    vim.bo[sidebar_buf].modifiable = false
+    return
+  end
+  local lines = { ' WORKSPACES     [‹]', ' a add  w worktree', ' b fold  r refresh', '' }
   local project_lines = {}
   local active_lines = {}
   local found = sessions()
@@ -123,6 +130,24 @@ local function refresh()
   end
 end
 
+local function focus_viewport()
+  if not viewport_win or not vim.api.nvim_win_is_valid(viewport_win) then return end
+  vim.api.nvim_set_current_win(viewport_win)
+  if viewport_buf and vim.api.nvim_buf_is_valid(viewport_buf) and vim.bo[viewport_buf].buftype == 'terminal' then
+    vim.cmd.startinsert()
+  end
+end
+
+M.focus_viewport = focus_viewport
+
+function M.toggle_sidebar()
+  if not sidebar_win or not vim.api.nvim_win_is_valid(sidebar_win) then return end
+  sidebar_collapsed = not sidebar_collapsed
+  vim.api.nvim_win_set_width(sidebar_win, sidebar_collapsed and 3 or 28)
+  refresh()
+  if sidebar_collapsed and vim.api.nvim_get_current_win() == sidebar_win then focus_viewport() end
+end
+
 local function detach_viewport()
   if viewport_job then
     pcall(vim.fn.jobstop, viewport_job)
@@ -161,14 +186,16 @@ local function switch(item)
     vim.cmd.stopinsert()
     if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then vim.api.nvim_set_current_win(sidebar_win) end
   end, { buffer = viewport_buf, desc = 'Focus workspace sidebar' })
-  vim.cmd.startinsert()
+  focus_viewport()
   refresh()
 end
 
 local function activate_row(line)
   local row = rows[line]
   if not row then return end
-  if row.kind == 'project' then
+  if row.kind == 'toggle' then
+    M.toggle_sidebar()
+  elseif row.kind == 'project' then
     collapsed[row.key] = not collapsed[row.key]
     refresh()
   else
@@ -313,16 +340,20 @@ function M.setup()
     { buffer = sidebar_buf, desc = 'Open project or attach workspace' })
   vim.keymap.set({ 'n', 't' }, '<LeftMouse>', function()
     local mouse = vim.fn.getmousepos()
-    if mouse.winid ~= sidebar_win or not rows[mouse.line] then return '<LeftMouse>' end
-    vim.schedule(function()
-      if not vim.api.nvim_win_is_valid(sidebar_win) then return end
-      vim.cmd.stopinsert()
-      vim.api.nvim_set_current_win(sidebar_win)
-      vim.api.nvim_win_set_cursor(sidebar_win, { mouse.line, 0 })
-      activate_row(mouse.line)
-    end)
-    return ''
+    if mouse.winid == sidebar_win and rows[mouse.line] then
+      vim.schedule(function()
+        if not vim.api.nvim_win_is_valid(sidebar_win) then return end
+        vim.cmd.stopinsert()
+        vim.api.nvim_set_current_win(sidebar_win)
+        vim.api.nvim_win_set_cursor(sidebar_win, { mouse.line, 0 })
+        activate_row(mouse.line)
+      end)
+      return ''
+    end
+    if mouse.winid == viewport_win and viewport_buf then vim.schedule(focus_viewport) end
+    return '<LeftMouse>'
   end, { expr = true, desc = 'Click project or workspace' })
+  vim.keymap.set({ 'n', 't' }, '<C-g><C-b>', M.toggle_sidebar, { desc = 'Fold workspace sidebar' })
   vim.keymap.set('n', 'a', function()
     vim.ui.input({ prompt = 'Workspace directory: ', default = vim.fn.getcwd() }, function(path)
       if path and path ~= '' then
@@ -332,6 +363,7 @@ function M.setup()
     end)
   end, { buffer = sidebar_buf, desc = 'Add workspace' })
   vim.keymap.set('n', 'w', prompt_worktree, { buffer = sidebar_buf, desc = 'Create Git worktree' })
+  vim.keymap.set('n', 'b', M.toggle_sidebar, { buffer = sidebar_buf, desc = 'Fold workspace sidebar' })
   vim.keymap.set('n', 'r', refresh, { buffer = sidebar_buf, desc = 'Refresh workspaces' })
   vim.api.nvim_create_user_command('WorkspacePocAdd', function(opts) add(opts.args) end,
     { nargs = 1, complete = 'dir' })

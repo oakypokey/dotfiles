@@ -25,6 +25,7 @@ local function inspect(path)
 end
 
 if stage == 'create' then
+  local manager = require('workspace_poc')
   local sidebar
   local viewport_win
   for _, win in ipairs(vim.api.nvim_list_wins()) do
@@ -41,6 +42,23 @@ if stage == 'create' then
     vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'unsaved work survives' })
     return vim.fn.getpid()
   ]])
+  vim.cmd.stopinsert()
+  vim.api.nvim_set_current_win(sidebar)
+  local expanded_viewport_width = vim.api.nvim_win_get_width(viewport_win)
+  manager.toggle_sidebar()
+  assert(vim.api.nvim_win_get_width(sidebar) == 3, 'sidebar did not fold to a rail')
+  assert(vim.api.nvim_win_get_width(viewport_win) > expanded_viewport_width, 'child viewport did not widen')
+  assert(vim.api.nvim_get_current_win() == viewport_win, 'fold did not focus the child')
+  local rail = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(sidebar), 0, -1, false)
+  assert(#rail == 1 and rail[1]:find('›', 1, true), 'expand button is missing')
+  manager.toggle_sidebar()
+  assert(vim.api.nvim_win_get_width(sidebar) == 28, 'sidebar did not expand')
+  assert(vim.api.nvim_win_get_width(viewport_win) == expanded_viewport_width, 'child viewport did not restore')
+  assert(inspect(first).pid == one, 'folding restarted the child')
+  vim.cmd.stopinsert()
+  vim.api.nvim_set_current_win(sidebar)
+  manager.focus_viewport()
+  assert(vim.api.nvim_get_current_win() == viewport_win, 'viewport focus failed')
   add(second)
   local sidebar_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(sidebar), 0, -1, false)
   local project_count = 0
@@ -53,7 +71,6 @@ if stage == 'create' then
   end
   assert(project_count == 1 and main_count == 1 and feature_count == 1,
     'Git worktrees are not grouped under one project')
-  local manager = require('workspace_poc')
   local third = root .. '/three'
   local fourth = root .. '/four'
   local created = manager.create_worktree(first, 'feature-three', third, { new_branch = true })
