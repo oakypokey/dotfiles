@@ -1,5 +1,8 @@
 # Dotfiles managed with chezmoi
 
+The experimental Neovim parent/child workspace proof of concept is documented in
+[docs/workspace-poc.md](docs/workspace-poc.md). It runs only with `NVIM_ROLE=parent`.
+
 This repository is the source directory for [`chezmoi`](https://www.chezmoi.io/), which manages my dotfiles and applies them into `$HOME`.
 
 ## How this repo uses chezmoi

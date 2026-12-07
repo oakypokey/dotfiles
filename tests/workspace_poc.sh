@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+config="$repo_root/dot_config/nvim"
+test_root=$(mktemp -d /tmp/workspace-poc.XXXXXX)
+socket_name="workspace-poc-test-$$"
+trap 'tmux -L "$socket_name" kill-server >/dev/null 2>&1 || :; rm -rf "$test_root"' EXIT HUP INT TERM
+
+mkdir -p "$test_root/one space" "$test_root/two" "$test_root/sockets" "$test_root/config" "$test_root/data" "$test_root/state" "$test_root/cache"
+chmod 700 "$test_root/sockets"
+export XDG_CONFIG_HOME="$test_root/config"
+export XDG_DATA_HOME="$test_root/data"
+export XDG_STATE_HOME="$test_root/state"
+export XDG_CACHE_HOME="$test_root/cache"
+export NVIM_ROLE=parent
+export NVIM_WORKSPACE_TMUX_SOCKET="$socket_name"
+export NVIM_WORKSPACE_SOCKET_DIR="$test_root/sockets"
+export WORKSPACE_POC_TEST_ROOT="$test_root"
+
+for stage in create reopen; do
+  WORKSPACE_POC_TEST_STAGE="$stage" nvim --headless --cmd "set rtp^=$config" -u "$config/init.lua" \
+    "+luafile $repo_root/tests/workspace_poc.lua" '+qa!'
+done
+
+session_count=$(tmux -L "$socket_name" list-sessions -F '#{session_name}' | wc -l | tr -d ' ')
+test "$session_count" -eq 2
+printf 'two child sessions survived both parent exits: ok\n'
