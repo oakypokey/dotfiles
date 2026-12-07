@@ -1,4 +1,4 @@
--- Phase 0 only: validate a persistent tmux viewport and child RPC.
+-- Incremental prototype: persistent child viewports, RPC, and Git worktree creation.
 -- tmux session options are the discovery source; there is no registry yet.
 local M = {}
 
@@ -70,23 +70,24 @@ local function project_for(path)
     local project_name = vim.fn.fnamemodify(project_path, ':t')
     local branch = vim.system({ 'git', '-C', path, 'symbolic-ref', '--quiet', '--short', 'HEAD' },
       { text = true }):wait(1000)
-    return git_dir, project_name, branch.code == 0 and vim.trim(branch.stdout) or vim.fn.fnamemodify(path, ':t')
+    return git_dir, project_name, branch.code == 0 and vim.trim(branch.stdout) or vim.fn.fnamemodify(path, ':t'), true, project_path
   end
   local parent = vim.fn.fnamemodify(path, ':h')
-  return parent, vim.fn.fnamemodify(parent, ':t'), vim.fn.fnamemodify(path, ':t')
+  return parent, vim.fn.fnamemodify(parent, ':t'), vim.fn.fnamemodify(path, ':t'), false, parent
 end
 
 local function refresh()
   if not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then return end
-  local lines = { ' WORKSPACES', ' a add  r refresh', '' }
+  local lines = { ' WORKSPACES', ' a add  w worktree', ' r refresh', '' }
   rows = {}
   local project_lines = {}
   local active_lines = {}
   local found = sessions()
   local groups = {}
   for _, item in ipairs(found) do
-    local key, name, label = project_for(item.path)
-    if not groups[key] then groups[key] = { key = key, name = name, workspaces = {} } end
+    local key, name, label, is_git, main_path = project_for(item.path)
+    if not groups[key] then groups[key] = { key = key, name = name, git = is_git, workspaces = {} } end
+    if not groups[key].source or item.path == main_path or item.id == active_id then groups[key].source = item end
     item.label = label
     table.insert(groups[key].workspaces, item)
   end
@@ -95,14 +96,14 @@ local function refresh()
   table.sort(ordered, function(a, b) return a.name:lower() < b.name:lower() end)
   for _, group in ipairs(ordered) do
     local line = #lines + 1
-    rows[line] = { kind = 'project', key = group.key }
+    rows[line] = { kind = 'project', key = group.key, source = group.source, git = group.git, name = group.name }
     lines[line] = string.format(' %s %s', collapsed[group.key] and '▸' or '▾', group.name)
     project_lines[#project_lines + 1] = line
     if not collapsed[group.key] then
       table.sort(group.workspaces, function(a, b) return a.label < b.label end)
       for _, item in ipairs(group.workspaces) do
         local workspace_line = #lines + 1
-        rows[workspace_line] = { kind = 'workspace', item = item }
+        rows[workspace_line] = { kind = 'workspace', item = item, git = group.git, name = group.name }
         local marker = item.id == active_id and '●' or socket_alive(item.socket) and '○' or '×'
         lines[workspace_line] = string.format('   %s %s', marker, item.label)
         if item.id == active_id then active_lines[#active_lines + 1] = workspace_line end
@@ -199,6 +200,74 @@ local function add(path)
   end
 end
 
+local function branch_check(source, branch, new_branch)
+  assert(branch ~= '', 'branch name is required')
+  local valid = vim.system({ 'git', 'check-ref-format', '--branch', branch }, { text = true }):wait(5000)
+  assert(valid.code == 0, 'invalid branch name: ' .. branch)
+  local exists = vim.system({ 'git', '-C', source, 'show-ref', '--quiet', '--verify', 'refs/heads/' .. branch },
+    { text = true }):wait(5000)
+  if new_branch then
+    assert(exists.code ~= 0, 'branch already exists: ' .. branch)
+  else
+    assert(exists.code == 0, 'local branch does not exist: ' .. branch)
+  end
+end
+
+local function default_worktree_path(source, project_name, branch)
+  local suffix = branch:gsub('[^%w%._%-]+', '-')
+  if suffix == '' then suffix = vim.fn.sha256(branch):sub(1, 8) end
+  return vim.fs.joinpath(vim.fn.fnamemodify(source, ':h'), project_name .. '-' .. suffix)
+end
+
+function M.create_worktree(source_path, branch, target_path, opts)
+  opts = opts or {}
+  local source = assert(uv.fs_realpath(source_path), 'source workspace does not exist')
+  local _, _, _, is_git = project_for(source)
+  assert(is_git, 'select a Git project or workspace')
+  branch = vim.trim(branch or '')
+  branch_check(source, branch, opts.new_branch == true)
+  assert(target_path and target_path ~= '', 'worktree path is required')
+  local target = vim.fn.fnamemodify(vim.fn.expand(target_path), ':p'):gsub('/+$', '')
+  assert(target ~= '' and not uv.fs_lstat(target), 'worktree path already exists: ' .. target)
+  local parent = uv.fs_stat(vim.fn.fnamemodify(target, ':h'))
+  assert(parent and parent.type == 'directory', 'worktree parent directory does not exist')
+  local args = { 'git', '-C', source, 'worktree', 'add' }
+  if opts.new_branch then
+    vim.list_extend(args, { '-b', branch, target, 'HEAD' })
+  else
+    vim.list_extend(args, { target, branch })
+  end
+  local result = vim.system(args, { text = true }):wait()
+  assert(result.code == 0, vim.trim(result.stderr))
+  local ok, err = pcall(add, target)
+  if not ok then error('worktree created at ' .. target .. ', but child launch failed: ' .. tostring(err)) end
+  return target
+end
+
+local function prompt_worktree()
+  local row = rows[vim.api.nvim_win_get_cursor(sidebar_win)[1]]
+  if not row then return vim.notify('Select a project or workspace', vim.log.levels.WARN) end
+  if not row.git then return vim.notify('Worktrees require a Git project', vim.log.levels.WARN) end
+  local source = row.source or row.item
+  vim.ui.select({ 'New branch from ' .. source.label, 'Existing local branch' },
+    { prompt = 'Create worktree:' }, function(choice, index)
+      if not choice then return end
+      local new_branch = index == 1
+      vim.ui.input({ prompt = 'Branch name: ' }, function(branch)
+        if not branch or branch == '' then return end
+        branch = vim.trim(branch)
+        local ok, err = pcall(branch_check, source.path, branch, new_branch)
+        if not ok then return vim.notify(err, vim.log.levels.ERROR) end
+        vim.ui.input({ prompt = 'Worktree path: ', default = default_worktree_path(source.path, row.name, branch) },
+          function(path)
+            if not path or path == '' then return end
+            local created, result = pcall(M.create_worktree, source.path, branch, path, { new_branch = new_branch })
+            if not created then vim.notify(result, vim.log.levels.ERROR) end
+          end)
+      end)
+    end)
+end
+
 local function status()
   local item
   for _, found in ipairs(sessions()) do
@@ -262,6 +331,7 @@ function M.setup()
       end
     end)
   end, { buffer = sidebar_buf, desc = 'Add workspace' })
+  vim.keymap.set('n', 'w', prompt_worktree, { buffer = sidebar_buf, desc = 'Create Git worktree' })
   vim.keymap.set('n', 'r', refresh, { buffer = sidebar_buf, desc = 'Refresh workspaces' })
   vim.api.nvim_create_user_command('WorkspacePocAdd', function(opts) add(opts.args) end,
     { nargs = 1, complete = 'dir' })

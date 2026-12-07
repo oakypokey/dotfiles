@@ -27,5 +27,5 @@ for stage in create reopen; do
 done
 
 session_count=$(tmux -L "$socket_name" list-sessions -F '#{session_name}' | wc -l | tr -d ' ')
-test "$session_count" -eq 2
-printf 'two child sessions survived both parent exits: ok\n'
+test "$session_count" -eq 4
+printf 'four child sessions survived both parent exits: ok\n'

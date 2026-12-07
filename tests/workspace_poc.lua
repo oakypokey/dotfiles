@@ -53,6 +53,28 @@ if stage == 'create' then
   end
   assert(project_count == 1 and main_count == 1 and feature_count == 1,
     'Git worktrees are not grouped under one project')
+  local manager = require('workspace_poc')
+  local third = root .. '/three'
+  local fourth = root .. '/four'
+  local created = manager.create_worktree(first, 'feature-three', third, { new_branch = true })
+  assert(created == third and vim.uv.fs_stat(third), 'new branch worktree was not created')
+  local git = vim.system({ 'git', '-C', third, 'symbolic-ref', '--short', 'HEAD' }, { text = true }):wait()
+  assert(git.code == 0 and vim.trim(git.stdout) == 'feature-three', 'new worktree has wrong branch')
+  local branch = vim.system({ 'git', '-C', first, 'branch', 'feature-four' }, { text = true }):wait()
+  assert(branch.code == 0, branch.stderr)
+  created = manager.create_worktree(first, 'feature-four', fourth, { new_branch = false })
+  assert(created == fourth and vim.uv.fs_stat(fourth), 'existing branch worktree was not created')
+  local invalid = pcall(manager.create_worktree, first, 'bad..branch', root .. '/invalid', { new_branch = true })
+  assert(not invalid and not vim.uv.fs_stat(root .. '/invalid'), 'invalid branch was accepted')
+  local occupied = pcall(manager.create_worktree, first, 'feature-five', second, { new_branch = true })
+  local no_branch = vim.system({ 'git', '-C', first, 'show-ref', '--quiet', '--verify',
+    'refs/heads/feature-five' }):wait()
+  assert(not occupied and vim.uv.fs_stat(second) and no_branch.code ~= 0, 'existing path was overwritten')
+  local checked_out = pcall(manager.create_worktree, first, 'main', root .. '/checked-out', { new_branch = false })
+  assert(not checked_out and not vim.uv.fs_stat(root .. '/checked-out'), 'checked-out branch was reused')
+  local worktrees = vim.system({ 'git', '-C', first, 'worktree', 'list', '--porcelain' }, { text = true }):wait()
+  assert(worktrees.code == 0 and worktrees.stdout:find(third, 1, true) and worktrees.stdout:find(fourth, 1, true),
+    'created worktrees missing from Git')
   local two = inspect(second)
   assert(two.pid ~= one, 'children share a process')
   assert(two.cwd == assert(vim.uv.fs_realpath(second)), 'second cwd mismatch')
@@ -87,8 +109,11 @@ if stage == 'create' then
 else
   local one = inspect(first)
   local two = inspect(second)
+  local three = inspect(root .. '/three')
+  local four = inspect(root .. '/four')
   assert(one.modified and one.line == 'unsaved work survives', 'child stopped with parent')
-  assert(one.pid ~= two.pid, 'children share a process after reattach')
+  assert(one.pid ~= two.pid and one.pid ~= three.pid and one.pid ~= four.pid,
+    'children share a process after reattach')
   add(first)
   print('parent restart/reattach: ok')
 end
