@@ -101,7 +101,8 @@ def hook():
 def run(argv):
     if not argv:
         raise ValueError("missing agent command")
-    update("starting", fresh=True, running=True, pid=os.getpid(), event="launch")
+    update("starting", fresh=True, running=True, pid=os.getpid(),
+           origin=os.environ.get("NVIM_WORKSPACE_AGENT_ORIGIN", "tmux"), event="launch")
     try:
         code = subprocess.call(argv)
     except OSError:

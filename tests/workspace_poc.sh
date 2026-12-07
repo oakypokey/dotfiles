@@ -21,10 +21,15 @@ export NVIM_WORKSPACE_TMUX_SOCKET="$socket_name"
 export NVIM_WORKSPACE_SOCKET_DIR="$test_root/sockets"
 export WORKSPACE_POC_TEST_ROOT="$test_root"
 export WORKSPACE_POC_TEST_SCRIPT="$config/scripts/workspace_agent.py"
+export WORKSPACE_POC_TEST_CONFIG="$config"
+
+WORKSPACE_POC_TEST_FILE="$repo_root/tests/ai_switch.lua" \
+  nvim --headless --clean --cmd "set rtp^=$config" "+luafile $repo_root/tests/run_nvim.lua"
 
 for stage in create reopen; do
-  WORKSPACE_POC_TEST_STAGE="$stage" nvim --headless --cmd "set rtp^=$config" -u "$config/init.lua" \
-    "+luafile $repo_root/tests/workspace_poc.lua" '+qa!'
+  WORKSPACE_POC_TEST_STAGE="$stage" WORKSPACE_POC_TEST_FILE="$repo_root/tests/workspace_poc.lua" \
+    nvim --headless --cmd "set rtp^=$config" -u "$config/init.lua" \
+    "+luafile $repo_root/tests/run_nvim.lua"
 done
 
 session_count=$(tmux -L "$socket_name" list-sessions -F '#{session_name}' | wc -l | tr -d ' ')

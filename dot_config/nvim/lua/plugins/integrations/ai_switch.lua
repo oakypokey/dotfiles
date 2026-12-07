@@ -19,33 +19,6 @@ local shared_keys = {
   { mode = 't', lhs = '<C-.>' },
 }
 
-local cleanup = {}
-
-local function pcall_cmd(cmd)
-  pcall(function() vim.cmd(cmd) end)
-end
-
-cleanup.claudecode = function()
-  local ok, claudecode = pcall(require, 'integrations.claudecode')
-  if ok and type(claudecode.stop) == 'function' then
-    claudecode.stop()
-  else
-    pcall_cmd 'ClaudeCodeStop'
-    pcall_cmd 'ClaudeCodeClose'
-  end
-end
-
-cleanup.opencode = function()
-  local ok, opencode = pcall(require, 'opencode')
-  if ok and type(opencode.disconnect) == 'function' then pcall(opencode.disconnect) end
-
-  local ok_terminal, terminal = pcall(require, 'snacks.terminal')
-  if ok_terminal then
-    local win = terminal.get('opencode --port', { create = false })
-    if win then pcall(function() win:close() end) end
-  end
-end
-
 local function clear_ai_keys()
   for _, key in ipairs(shared_keys) do
     pcall(vim.keymap.del, key.mode, key.lhs)
@@ -61,23 +34,25 @@ end
 local setup = {
   ['claudecode.nvim'] = function() require('integrations.claudecode').setup(nil, require('integrations.claudecode').opts) end,
   ['opencode.nvim'] = function() require('integrations.opencode').setup() end,
+  codex = function() require('integrations.codex').setup() end,
 }
 
 function M.switch(name)
-  local other = name == 'opencode.nvim' and 'claudecode.nvim' or 'opencode.nvim'
-
-  cleanup[other:gsub('%.nvim$', '')]()
+  assert(setup[name], 'unknown AI integration: ' .. tostring(name))
+  -- Switching keymaps must not terminate another provider's active session.
   clear_ai_keys()
   vim.g.ai_integration = name:gsub('%.nvim$', '')
-  load_plugin(name)
+  if name ~= 'codex' then load_plugin(name) end
   setup[name]()
 
-  vim.notify('Using ' .. (name == 'opencode.nvim' and 'opencode' or 'Claude Code'), vim.log.levels.INFO)
+  local label = ({ ['claudecode.nvim'] = 'Claude Code', ['opencode.nvim'] = 'OpenCode', codex = 'Codex' })[name]
+  vim.notify('Using ' .. label, vim.log.levels.INFO)
 end
 
 function M.setup()
-  vim.keymap.set('n', '<leader>tc', function() M.switch 'claudecode.nvim' end, { desc = 'Use Claude Code integration' })
-  vim.keymap.set('n', '<leader>to', function() M.switch 'opencode.nvim' end, { desc = 'Use opencode integration' })
+  vim.keymap.set('n', '<leader>tad', function() M.switch 'claudecode.nvim' end, { desc = 'Use Clau[d]e integration' })
+  vim.keymap.set('n', '<leader>tao', function() M.switch 'opencode.nvim' end, { desc = 'Use [O]penCode integration' })
+  vim.keymap.set('n', '<leader>tac', function() M.switch 'codex' end, { desc = 'Use [C]odex integration' })
 end
 
 return M

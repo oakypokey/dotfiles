@@ -166,6 +166,42 @@ if stage == 'create' then
   emit('Stop')
   assert(vim.wait(2000, function() return sidebar_contains('fake turn done') end, 50), 'parent missed done event')
   agent_manager.editor(agent_item)
+  local child_job = child(first, [[
+    local python = vim.fn.exepath('python3')
+    local base = assert(vim.env.WORKSPACE_POC_TEST_ROOT)
+    local id = vim.fn.sha256(assert(vim.uv.fs_realpath(vim.fn.getcwd()))):sub(1, 12)
+    return vim.fn.jobstart({ python, assert(vim.env.WORKSPACE_POC_TEST_SCRIPT), 'run', '--',
+      python, '-c', 'import time; time.sleep(8)' }, { env = {
+      NVIM_WORKSPACE_AGENT_STATE = base .. '/sockets/agents/' .. id .. '--codex.json',
+      NVIM_WORKSPACE_AGENT_RUN_ID = 'child-test-run',
+      NVIM_WORKSPACE_AGENT_PROVIDER = 'codex',
+      NVIM_WORKSPACE_AGENT_ORIGIN = 'child',
+    } })
+  ]])
+  assert(child_job > 0, 'child agent runner failed to start')
+  assert(vim.wait(2000, function() return sidebar_contains('codex starting') end, 50),
+    'parent missed agent running inside child')
+  child(first, [[
+    vim.opt.rtp:prepend(assert(vim.env.WORKSPACE_POC_TEST_CONFIG))
+    package.loaded['snacks.terminal'] = {
+      get = function() return nil end,
+      open = function(command, opts)
+        vim.g.test_codex_command = command
+        vim.g.test_codex_env = opts.env
+        return {}
+      end,
+    }
+    require('integrations.codex').setup()
+    require('integrations.codex').focus()
+    assert(vim.g.test_codex_command[3] == 'run', 'child Codex did not use status recorder')
+    assert(vim.g.test_codex_env.NVIM_WORKSPACE_AGENT_ORIGIN == 'child', 'child status origin is missing')
+    package.loaded['integrations.codex'] = { focus = function() vim.g.test_agent_focused = true end }
+    return true
+  ]])
+  agent_manager.attach(agent_item, 'codex')
+  assert(vim.wait(2000, function()
+    return child(first, 'return vim.g.test_agent_focused == true')
+  end, 50), 'agent row did not focus child-side terminal')
   print('create/switch/RPC/unsaved buffer: ok')
 else
   local sidebar
@@ -177,6 +213,7 @@ else
   assert(sidebar, 'reopened parent lost sidebar')
   local lines = vim.api.nvim_buf_get_lines(sidebar, 0, -1, false)
   assert(table.concat(lines, '\n'):find('fake turn done', 1, true), 'reopened parent lost agent status')
+  assert(table.concat(lines, '\n'):find('codex starting', 1, true), 'reopened parent lost child agent status')
   local one = inspect(first)
   local two = inspect(second)
   local three = inspect(root .. '/three')

@@ -43,6 +43,10 @@ local function read_state(path)
   return decoded and type(state) == 'table' and state or nil
 end
 
+local function process_alive(state)
+  return state.running and type(state.pid) == 'number' and uv.kill(state.pid, 0) == 0
+end
+
 function M.register(name, provider)
   assert(name:match('^[%w_-]+$'), 'invalid agent provider name')
   assert(type(provider) == 'table' and type(provider.command) == 'function', 'provider needs command(context)')
@@ -75,7 +79,7 @@ function M.list(item)
   local result = {}
   for provider in pairs(known) do
     local state = read_state(state_path(item, provider)) or {}
-    local running = names['agent-' .. provider] == true
+    local running = names['agent-' .. provider] == true or process_alive(state)
     local status = state.status or (running and 'starting' or 'unknown')
     if not running and state.running then status = 'disconnected' end
     result[#result + 1] = {
@@ -91,9 +95,21 @@ function M.list(item)
 end
 
 function M.attach(item, name)
-  assert(windows(item)['agent-' .. name], 'agent is not running: ' .. name)
-  local result = tmux { 'select-window', '-t', item.name .. ':agent-' .. name }
-  assert(result.code == 0, result.stderr)
+  if windows(item)['agent-' .. name] then
+    local result = tmux { 'select-window', '-t', item.name .. ':agent-' .. name }
+    assert(result.code == 0, result.stderr)
+    return
+  end
+  local state = read_state(state_path(item, name)) or {}
+  assert(state.origin == 'child' and process_alive(state), 'agent is not running: ' .. name)
+  M.editor(item)
+  local socket = item.socket or vim.fs.joinpath(vim.fs.dirname(state_dir), item.id .. '.sock')
+  local channel = assert(vim.fn.sockconnect('pipe', socket, { rpc = true }), 'child RPC unavailable')
+  assert(channel > 0, 'child RPC unavailable')
+  local ok, err = pcall(vim.rpcrequest, channel, 'nvim_exec_lua',
+    'vim.schedule(function() require("integrations.' .. name .. '").focus() end)', {})
+  vim.fn.chanclose(channel)
+  assert(ok, err)
 end
 
 function M.editor(item)
@@ -104,6 +120,8 @@ end
 function M.start(item, name)
   local provider = assert(providers[name], 'unknown agent provider: ' .. name)
   if windows(item)['agent-' .. name] then M.attach(item, name); return end
+  local state = read_state(state_path(item, name)) or {}
+  if state.origin == 'child' and process_alive(state) then M.attach(item, name); return end
   local python = vim.fn.exepath('python3')
   assert(python ~= '' and uv.fs_stat(script), 'workspace agent event recorder requires Python 3')
   local path = state_path(item, name)
