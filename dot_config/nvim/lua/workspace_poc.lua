@@ -3,6 +3,7 @@
 local M = {}
 
 local uv = vim.uv
+local agents = require('workspace_poc.agents')
 local socket_name = vim.env.NVIM_WORKSPACE_TMUX_SOCKET or 'nvim-workspaces-poc'
 local socket_dir = vim.env.NVIM_WORKSPACE_SOCKET_DIR or ('/tmp/nvim-workspaces-' .. uv.getuid())
 local active_id
@@ -14,6 +15,7 @@ local viewport_job
 local rows = {}
 local collapsed = {}
 local sidebar_collapsed = false
+local agent_seen = {}
 
 local function tmux(args)
   local cmd = { 'tmux', '-L', socket_name }
@@ -77,18 +79,59 @@ local function project_for(path)
   return parent, vim.fn.fnamemodify(parent, ':t'), vim.fn.fnamemodify(path, ':t'), false, parent
 end
 
+local agent_display = {
+  starting = { '…', 'starting' },
+  idle = { '○', 'idle' },
+  working = { '◉', 'working' },
+  awaiting_permission = { '!', 'permission' },
+  turn_finished = { '✓', 'turn done' },
+  inactive = { '○', 'stopped' },
+  error = { '×', 'error' },
+  disconnected = { '×', 'disconnected' },
+  unknown = { '?', 'unknown' },
+}
+
+local function observe_agent(item, agent)
+  local key = item.id .. '--' .. agent.provider
+  local sequence = agent.sequence or 0
+  local previous = agent_seen[key]
+  agent_seen[key] = { sequence = sequence, status = agent.status }
+  if previous == nil or (sequence == previous.sequence and agent.status == previous.status) then return end
+  if agent.status == 'working' and previous.status ~= 'working' then
+    vim.notify(agent.provider .. ' working in ' .. vim.fn.fnamemodify(item.path, ':t'))
+  elseif agent.status == 'awaiting_permission' then
+    vim.notify(agent.provider .. ' needs permission in ' .. vim.fn.fnamemodify(item.path, ':t'), vim.log.levels.WARN)
+  elseif agent.status == 'turn_finished' then
+    vim.notify(agent.provider .. ' turn finished in ' .. vim.fn.fnamemodify(item.path, ':t'))
+  elseif agent.status == 'error' or agent.status == 'disconnected' then
+    vim.notify(agent.provider .. ' disconnected in ' .. vim.fn.fnamemodify(item.path, ':t'), vim.log.levels.ERROR)
+  end
+end
+
 local function refresh()
   if not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then return end
   rows = { [1] = { kind = 'toggle' } }
   if sidebar_collapsed then
+    local marker = ' ›'
+    for _, item in ipairs(sessions()) do
+      for _, agent in ipairs(agents.list(item)) do
+        observe_agent(item, agent)
+        if agent.status == 'awaiting_permission' or agent.status == 'error' then
+          marker = ' ›!'
+        elseif agent.status == 'turn_finished' and marker == ' ›' then
+          marker = ' ›✓'
+        end
+      end
+    end
     vim.bo[sidebar_buf].modifiable = true
-    vim.api.nvim_buf_set_lines(sidebar_buf, 0, -1, false, { ' ›' })
+    vim.api.nvim_buf_set_lines(sidebar_buf, 0, -1, false, { marker })
     vim.bo[sidebar_buf].modifiable = false
     return
   end
-  local lines = { ' WORKSPACES     [‹]', ' a add  w worktree', ' b fold  r refresh', '' }
+  local lines = { ' WORKSPACES     [‹]', ' a add  w worktree', ' A agent  e editor', ' b fold  r refresh', '' }
   local project_lines = {}
   local active_lines = {}
+  local attention_lines = {}
   local found = sessions()
   local groups = {}
   for _, item in ipairs(found) do
@@ -96,6 +139,17 @@ local function refresh()
     if not groups[key] then groups[key] = { key = key, name = name, git = is_git, workspaces = {} } end
     if not groups[key].source or item.path == main_path or item.id == active_id then groups[key].source = item end
     item.label = label
+    item.agent_states = agents.list(item)
+    for _, agent in ipairs(item.agent_states) do
+      observe_agent(item, agent)
+      if agent.status == 'awaiting_permission' or agent.status == 'error' then
+        groups[key].attention = '!'
+      elseif agent.status == 'working' and not groups[key].attention then
+        groups[key].attention = '◉'
+      elseif agent.status == 'turn_finished' and not groups[key].attention then
+        groups[key].attention = '✓'
+      end
+    end
     table.insert(groups[key].workspaces, item)
   end
   local ordered = {}
@@ -104,7 +158,8 @@ local function refresh()
   for _, group in ipairs(ordered) do
     local line = #lines + 1
     rows[line] = { kind = 'project', key = group.key, source = group.source, git = group.git, name = group.name }
-    lines[line] = string.format(' %s %s', collapsed[group.key] and '▸' or '▾', group.name)
+    lines[line] = string.format(' %s %s%s', collapsed[group.key] and '▸' or '▾', group.name,
+      group.attention and ' ' .. group.attention or '')
     project_lines[#project_lines + 1] = line
     if not collapsed[group.key] then
       table.sort(group.workspaces, function(a, b) return a.label < b.label end)
@@ -114,6 +169,15 @@ local function refresh()
         local marker = item.id == active_id and '●' or socket_alive(item.socket) and '○' or '×'
         lines[workspace_line] = string.format('   %s %s', marker, item.label)
         if item.id == active_id then active_lines[#active_lines + 1] = workspace_line end
+        for _, agent in ipairs(item.agent_states) do
+          local display = agent_display[agent.status] or agent_display.unknown
+          local agent_line = #lines + 1
+          rows[agent_line] = { kind = 'agent', item = item, provider = agent.provider }
+          lines[agent_line] = string.format('     %s %s %s', display[1], agent.provider, display[2])
+          if agent.status == 'awaiting_permission' or agent.status == 'error' then
+            attention_lines[#attention_lines + 1] = agent_line
+          end
+        end
       end
     end
     lines[#lines + 1] = ''
@@ -127,6 +191,9 @@ local function refresh()
   end
   for _, line in ipairs(active_lines) do
     vim.api.nvim_buf_add_highlight(sidebar_buf, -1, 'Title', line - 1, 0, -1)
+  end
+  for _, line in ipairs(attention_lines) do
+    vim.api.nvim_buf_add_highlight(sidebar_buf, -1, 'DiagnosticWarn', line - 1, 0, -1)
   end
 end
 
@@ -198,10 +265,37 @@ local function activate_row(line)
   elseif row.kind == 'project' then
     collapsed[row.key] = not collapsed[row.key]
     refresh()
+  elseif row.kind == 'agent' then
+    local ok, err = pcall(agents.attach, row.item, row.provider)
+    if ok then focus_viewport() else vim.notify(err, vim.log.levels.ERROR) end
   else
     switch(row.item)
   end
 end
+
+local function selected_workspace()
+  local row = rows[vim.api.nvim_win_get_cursor(sidebar_win)[1]]
+  return row and (row.item or row.source) or nil
+end
+
+local function open_agent(name)
+  local item = selected_workspace()
+  if not item then return vim.notify('Select a workspace or project', vim.log.levels.WARN) end
+  local function start(provider)
+    if not provider then return end
+    local ok, err = pcall(agents.start, item, provider)
+    if not ok then return vim.notify(err, vim.log.levels.ERROR) end
+    focus_viewport()
+    refresh()
+  end
+  if name then return start(name) end
+  local available = agents.available()
+  if #available == 1 then return start(available[1]) end
+  vim.ui.select(available, { prompt = 'Agent provider:' }, start)
+end
+
+M.register_agent_provider = agents.register
+M.agent_status = agents.list
 
 local function add(path)
   ensure_socket_dir()
@@ -318,6 +412,7 @@ end
 function M.setup()
   assert(vim.fn.executable('tmux') == 1, 'workspace proof of concept requires tmux')
   ensure_socket_dir()
+  agents.setup { socket_dir = socket_dir, tmux = tmux, on_change = refresh }
   vim.o.number = false
   vim.o.laststatus = 2
   vim.o.mouse = 'a'
@@ -365,12 +460,24 @@ function M.setup()
   vim.keymap.set('n', 'w', prompt_worktree, { buffer = sidebar_buf, desc = 'Create Git worktree' })
   vim.keymap.set('n', 'b', M.toggle_sidebar, { buffer = sidebar_buf, desc = 'Fold workspace sidebar' })
   vim.keymap.set('n', 'r', refresh, { buffer = sidebar_buf, desc = 'Refresh workspaces' })
+  vim.keymap.set('n', 'A', function() open_agent() end, { buffer = sidebar_buf, desc = 'Start or attach agent' })
+  vim.keymap.set('n', 'e', function()
+    local item = selected_workspace()
+    if not item then return end
+    local ok, err = pcall(agents.editor, item)
+    if ok then focus_viewport() else vim.notify(err, vim.log.levels.ERROR) end
+  end, { buffer = sidebar_buf, desc = 'Focus child editor' })
   vim.api.nvim_create_user_command('WorkspacePocAdd', function(opts) add(opts.args) end,
     { nargs = 1, complete = 'dir' })
   vim.api.nvim_create_user_command('WorkspacePocRefresh', refresh, {})
   vim.api.nvim_create_user_command('WorkspacePocStatus', status, {})
+  vim.api.nvim_create_user_command('WorkspacePocAgent', function(opts) open_agent(opts.args ~= '' and opts.args or nil) end,
+    { nargs = '?', complete = function() return agents.available() end })
   vim.api.nvim_create_autocmd('VimResized', { callback = function() refresh() end })
-  vim.api.nvim_create_autocmd('VimLeavePre', { callback = detach_viewport })
+  vim.api.nvim_create_autocmd('VimLeavePre', { callback = function()
+    agents.close()
+    detach_viewport()
+  end })
   refresh()
 end
 

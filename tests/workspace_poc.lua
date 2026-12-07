@@ -122,8 +122,61 @@ if stage == 'create' then
   assert(viewport, 'missing terminal viewport')
   vim.api.nvim_win_set_width(viewport, vim.api.nvim_win_get_width(viewport) + 8)
   assert(vim.wait(2000, function() return pane_width() ~= before end, 50), 'tmux did not resize with viewport')
+  manager.register_agent_provider('fake', {
+    command = function(context)
+      return { context.python, '-c', 'import time; time.sleep(8)' }
+    end,
+  })
+  local agent_item = { id = id, name = 'ws-' .. id, path = assert(vim.uv.fs_realpath(first)) }
+  local agent_manager = require('workspace_poc.agents')
+  agent_manager.start(agent_item, 'fake')
+  local state_path = root .. '/sockets/agents/' .. id .. '--fake.json'
+  assert(vim.wait(2000, function() return vim.uv.fs_stat(state_path) ~= nil end, 25), 'agent state was not written')
+  local state = vim.json.decode(table.concat(vim.fn.readfile(state_path), '\n'))
+  assert(state.status == 'starting', 'agent did not report startup')
+  local script = vim.env.WORKSPACE_POC_TEST_SCRIPT
+  local function emit(event)
+    local result = vim.system({ vim.fn.exepath('python3'), script, 'hook' }, {
+      text = true,
+      stdin = vim.json.encode({ hook_event_name = event, session_id = 'fake-session' }),
+      env = {
+        NVIM_WORKSPACE_AGENT_STATE = state_path,
+        NVIM_WORKSPACE_AGENT_RUN_ID = state.run_id,
+        NVIM_WORKSPACE_AGENT_PROVIDER = 'fake',
+      },
+    }):wait(3000)
+    assert(result.code == 0, result.stderr)
+  end
+  local function sidebar_contains(needle)
+    local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(sidebar), 0, -1, false)
+    for _, line in ipairs(lines) do
+      if line:find(needle, 1, true) then return true end
+    end
+    return false
+  end
+  emit('UserPromptSubmit')
+  assert(vim.wait(2000, function() return sidebar_contains('fake working') end, 50), 'parent missed working event')
+  emit('PermissionRequest')
+  assert(vim.wait(2000, function() return sidebar_contains('fake permission') end, 50), 'parent missed permission event')
+  manager.toggle_sidebar()
+  assert(vim.wait(1000, function() return sidebar_contains('›!') end, 50), 'rail missed attention event')
+  manager.toggle_sidebar()
+  emit('PostToolUse')
+  assert(vim.wait(2000, function() return sidebar_contains('fake working') end, 50), 'parent missed resumed work')
+  emit('Stop')
+  assert(vim.wait(2000, function() return sidebar_contains('fake turn done') end, 50), 'parent missed done event')
+  agent_manager.editor(agent_item)
   print('create/switch/RPC/unsaved buffer: ok')
 else
+  local sidebar
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    if vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)) == 'workspace-poc://sidebar' then
+      sidebar = vim.api.nvim_win_get_buf(win)
+    end
+  end
+  assert(sidebar, 'reopened parent lost sidebar')
+  local lines = vim.api.nvim_buf_get_lines(sidebar, 0, -1, false)
+  assert(table.concat(lines, '\n'):find('fake turn done', 1, true), 'reopened parent lost agent status')
   local one = inspect(first)
   local two = inspect(second)
   local three = inspect(root .. '/three')

@@ -20,6 +20,7 @@ export NVIM_ROLE=parent
 export NVIM_WORKSPACE_TMUX_SOCKET="$socket_name"
 export NVIM_WORKSPACE_SOCKET_DIR="$test_root/sockets"
 export WORKSPACE_POC_TEST_ROOT="$test_root"
+export WORKSPACE_POC_TEST_SCRIPT="$config/scripts/workspace_agent.py"
 
 for stage in create reopen; do
   WORKSPACE_POC_TEST_STAGE="$stage" nvim --headless --cmd "set rtp^=$config" -u "$config/init.lua" \
