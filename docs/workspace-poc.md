@@ -27,7 +27,7 @@ After applying this branch with chezmoi:
 NVIM_ROLE=parent nvim
 ```
 
-In the sidebar, press `a` and enter an existing directory, or run `:WorkspacePocAdd /path/to/repo`. Press Enter on a workspace to attach, `r` to refresh, and `<C-g><C-g>` from the viewport to return to the sidebar. `:WorkspacePocStatus` queries the active child's PID, cwd, file, and modified flag through RPC. The ordinary tmux server is untouched. A managed session can also be opened directly with `tmux -L nvim-workspaces-poc attach -t ws-<id>`.
+The parent keeps a 28-column sidebar on the left and the child viewport on the right. Git worktrees appear under their shared repository; ordinary directories appear under their parent directory. In the sidebar, press `a` and enter an existing directory, or run `:WorkspacePocAdd /path/to/repo`. Click a workspace or press Enter on it to attach and focus the child. Click a project or press Enter on it to collapse or expand it. Press `r` to refresh, and `<C-g><C-g>` from the viewport to return to the sidebar. In a child, the Snacks file explorer opens on the right. `:WorkspacePocStatus` queries the active child's PID, cwd, file, and modified flag through RPC. The ordinary tmux server is untouched. A managed session can also be opened directly with `tmux -L nvim-workspaces-poc attach -t ws-<id>`.
 
 To run the branch before applying it, start Neovim with this repository's config on the runtime path:
 

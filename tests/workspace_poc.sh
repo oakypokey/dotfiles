@@ -7,8 +7,11 @@ test_root=$(mktemp -d /tmp/workspace-poc.XXXXXX)
 socket_name="workspace-poc-test-$$"
 trap 'tmux -L "$socket_name" kill-server >/dev/null 2>&1 || :; rm -rf "$test_root"' EXIT HUP INT TERM
 
-mkdir -p "$test_root/one space" "$test_root/two" "$test_root/sockets" "$test_root/config" "$test_root/data" "$test_root/state" "$test_root/cache"
+mkdir -p "$test_root/one space" "$test_root/sockets" "$test_root/config" "$test_root/data" "$test_root/state" "$test_root/cache"
 chmod 700 "$test_root/sockets"
+git init -q -b main "$test_root/one space"
+git -C "$test_root/one space" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m seed
+git -C "$test_root/one space" worktree add -q -b feature-two "$test_root/two"
 export XDG_CONFIG_HOME="$test_root/config"
 export XDG_DATA_HOME="$test_root/data"
 export XDG_STATE_HOME="$test_root/state"

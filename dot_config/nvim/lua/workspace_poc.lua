@@ -12,6 +12,7 @@ local viewport_win
 local viewport_buf
 local viewport_job
 local rows = {}
+local collapsed = {}
 
 local function tmux(args)
   local cmd = { 'tmux', '-L', socket_name }
@@ -60,21 +61,65 @@ local function socket_alive(path)
   return alive
 end
 
+local function project_for(path)
+  local common = vim.system({ 'git', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir' },
+    { text = true }):wait(1000)
+  if common.code == 0 then
+    local git_dir = vim.trim(common.stdout)
+    local project_path = vim.fn.fnamemodify(git_dir, ':h')
+    local project_name = vim.fn.fnamemodify(project_path, ':t')
+    local branch = vim.system({ 'git', '-C', path, 'symbolic-ref', '--quiet', '--short', 'HEAD' },
+      { text = true }):wait(1000)
+    return git_dir, project_name, branch.code == 0 and vim.trim(branch.stdout) or vim.fn.fnamemodify(path, ':t')
+  end
+  local parent = vim.fn.fnamemodify(path, ':h')
+  return parent, vim.fn.fnamemodify(parent, ':t'), vim.fn.fnamemodify(path, ':t')
+end
+
 local function refresh()
   if not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then return end
-  local lines = { ' WORKSPACES', '', ' a add directory', ' r refresh', ' <CR> attach', ' <C-g><C-g> sidebar', '' }
+  local lines = { ' WORKSPACES', ' a add  r refresh', '' }
   rows = {}
+  local project_lines = {}
+  local active_lines = {}
   local found = sessions()
+  local groups = {}
   for _, item in ipairs(found) do
-    local line = #lines + 1
-    rows[line] = item
-    lines[line] = string.format(' %s %s %s', item.id == active_id and '●' or '○',
-      vim.fn.fnamemodify(item.path, ':t'), socket_alive(item.socket) and 'ready' or 'starting')
+    local key, name, label = project_for(item.path)
+    if not groups[key] then groups[key] = { key = key, name = name, workspaces = {} } end
+    item.label = label
+    table.insert(groups[key].workspaces, item)
   end
-  if #found == 0 then lines[#lines + 1] = ' (none)' end
+  local ordered = {}
+  for _, group in pairs(groups) do table.insert(ordered, group) end
+  table.sort(ordered, function(a, b) return a.name:lower() < b.name:lower() end)
+  for _, group in ipairs(ordered) do
+    local line = #lines + 1
+    rows[line] = { kind = 'project', key = group.key }
+    lines[line] = string.format(' %s %s', collapsed[group.key] and '▸' or '▾', group.name)
+    project_lines[#project_lines + 1] = line
+    if not collapsed[group.key] then
+      table.sort(group.workspaces, function(a, b) return a.label < b.label end)
+      for _, item in ipairs(group.workspaces) do
+        local workspace_line = #lines + 1
+        rows[workspace_line] = { kind = 'workspace', item = item }
+        local marker = item.id == active_id and '●' or socket_alive(item.socket) and '○' or '×'
+        lines[workspace_line] = string.format('   %s %s', marker, item.label)
+        if item.id == active_id then active_lines[#active_lines + 1] = workspace_line end
+      end
+    end
+    lines[#lines + 1] = ''
+  end
+  if #found == 0 then lines[#lines + 1] = ' (no workspaces)' end
   vim.bo[sidebar_buf].modifiable = true
   vim.api.nvim_buf_set_lines(sidebar_buf, 0, -1, false, lines)
   vim.bo[sidebar_buf].modifiable = false
+  for _, line in ipairs(project_lines) do
+    vim.api.nvim_buf_add_highlight(sidebar_buf, -1, 'Directory', line - 1, 0, -1)
+  end
+  for _, line in ipairs(active_lines) do
+    vim.api.nvim_buf_add_highlight(sidebar_buf, -1, 'Title', line - 1, 0, -1)
+  end
 end
 
 local function detach_viewport()
@@ -117,6 +162,17 @@ local function switch(item)
   end, { buffer = viewport_buf, desc = 'Focus workspace sidebar' })
   vim.cmd.startinsert()
   refresh()
+end
+
+local function activate_row(line)
+  local row = rows[line]
+  if not row then return end
+  if row.kind == 'project' then
+    collapsed[row.key] = not collapsed[row.key]
+    refresh()
+  else
+    switch(row.item)
+  end
 end
 
 local function add(path)
@@ -175,13 +231,29 @@ function M.setup()
   vim.bo[sidebar_buf].bufhidden = 'hide'
   vim.api.nvim_win_set_buf(0, sidebar_buf)
   sidebar_win = vim.api.nvim_get_current_win()
-  vim.api.nvim_win_set_width(sidebar_win, 30)
-  vim.cmd.vsplit()
+  vim.cmd('rightbelow vsplit')
   viewport_win = vim.api.nvim_get_current_win()
   vim.api.nvim_win_set_buf(viewport_win, vim.api.nvim_create_buf(false, true))
+  vim.api.nvim_win_set_width(sidebar_win, 28)
+  vim.wo[sidebar_win].winfixwidth = true
+  vim.wo[sidebar_win].number = false
+  vim.wo[sidebar_win].signcolumn = 'no'
+  vim.wo[sidebar_win].wrap = false
   vim.api.nvim_set_current_win(sidebar_win)
-  vim.keymap.set('n', '<CR>', function() switch(rows[vim.api.nvim_win_get_cursor(0)[1]]) end,
-    { buffer = sidebar_buf, desc = 'Attach workspace' })
+  vim.keymap.set('n', '<CR>', function() activate_row(vim.api.nvim_win_get_cursor(0)[1]) end,
+    { buffer = sidebar_buf, desc = 'Open project or attach workspace' })
+  vim.keymap.set({ 'n', 't' }, '<LeftMouse>', function()
+    local mouse = vim.fn.getmousepos()
+    if mouse.winid ~= sidebar_win or not rows[mouse.line] then return '<LeftMouse>' end
+    vim.schedule(function()
+      if not vim.api.nvim_win_is_valid(sidebar_win) then return end
+      vim.cmd.stopinsert()
+      vim.api.nvim_set_current_win(sidebar_win)
+      vim.api.nvim_win_set_cursor(sidebar_win, { mouse.line, 0 })
+      activate_row(mouse.line)
+    end)
+    return ''
+  end, { expr = true, desc = 'Click project or workspace' })
   vim.keymap.set('n', 'a', function()
     vim.ui.input({ prompt = 'Workspace directory: ', default = vim.fn.getcwd() }, function(path)
       if path and path ~= '' then

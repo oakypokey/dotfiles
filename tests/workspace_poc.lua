@@ -25,6 +25,16 @@ local function inspect(path)
 end
 
 if stage == 'create' then
+  local sidebar
+  local viewport_win
+  for _, win in ipairs(vim.api.nvim_list_wins()) do
+    local name = vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win))
+    if name == 'workspace-poc://sidebar' then sidebar = win else viewport_win = win end
+  end
+  assert(sidebar and viewport_win, 'parent layout is incomplete')
+  assert(vim.api.nvim_win_get_position(sidebar)[2] == 0, 'sidebar is not on the left')
+  assert(vim.api.nvim_win_get_position(viewport_win)[2] > 0, 'viewport is not on the right')
+  assert(vim.api.nvim_win_get_width(sidebar) == 28, 'sidebar width is wrong')
   add(first)
   local one = child(first, [[
     vim.cmd.enew()
@@ -32,6 +42,17 @@ if stage == 'create' then
     return vim.fn.getpid()
   ]])
   add(second)
+  local sidebar_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(sidebar), 0, -1, false)
+  local project_count = 0
+  local main_count = 0
+  local feature_count = 0
+  for _, line in ipairs(sidebar_lines) do
+    if line:find('one space', 1, true) then project_count = project_count + 1 end
+    if line:find('main', 1, true) then main_count = main_count + 1 end
+    if line:find('feature-two', 1, true) then feature_count = feature_count + 1 end
+  end
+  assert(project_count == 1 and main_count == 1 and feature_count == 1,
+    'Git worktrees are not grouped under one project')
   local two = inspect(second)
   assert(two.pid ~= one, 'children share a process')
   assert(two.cwd == assert(vim.uv.fs_realpath(second)), 'second cwd mismatch')
