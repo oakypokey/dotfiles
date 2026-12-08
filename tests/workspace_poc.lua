@@ -46,6 +46,7 @@ end
 
 if stage == 'create' then
   local manager = require('workspace_poc')
+  assert(vim.o.laststatus == 0, 'parent status line is visible')
   local sidebar
   local viewport_win
   for _, win in ipairs(vim.api.nvim_list_wins()) do

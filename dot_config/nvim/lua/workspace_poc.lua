@@ -708,7 +708,7 @@ function M.setup()
   ensure_socket_dir()
   agents.setup { socket_dir = socket_dir, tmux = tmux, on_change = refresh }
   vim.o.number = false
-  vim.o.laststatus = 2
+  vim.o.laststatus = 0
   vim.o.mouse = 'a'
   sidebar_buf = vim.api.nvim_create_buf(false, true)
   vim.api.nvim_buf_set_name(sidebar_buf, 'workspace-poc://sidebar')
