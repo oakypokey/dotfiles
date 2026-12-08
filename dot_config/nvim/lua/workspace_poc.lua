@@ -17,6 +17,11 @@ local rows = {}
 local collapsed = {}
 local sidebar_collapsed = false
 local agent_seen = {}
+local snacks
+local window_poller
+local window_poll_pending = false
+local window_signature
+local refresh
 local sidebar_ns = vim.api.nvim_create_namespace('workspace_poc_sidebar')
 
 local highlight_links = {
@@ -35,6 +40,16 @@ local function setup_highlights()
   for name, link in pairs(highlight_links) do
     vim.api.nvim_set_hl(0, 'WorkspacePoc' .. name, { default = true, link = link })
   end
+end
+
+local function setup_snacks()
+  local ok, plugin = pcall(require, 'snacks')
+  if not ok then
+    vim.pack.add { require('util.github')('folke/snacks.nvim') }
+    plugin = require('snacks')
+  end
+  plugin.setup { input = {}, picker = {} }
+  snacks = plugin
 end
 
 local function fit(text, width)
@@ -60,6 +75,37 @@ local function tmux(args)
   local cmd = { 'tmux', '-L', socket_name }
   vim.list_extend(cmd, args)
   return vim.system(cmd, { text = true }):wait(5000)
+end
+
+local function window_snapshot()
+  return { 'tmux', '-L', socket_name, 'list-windows', '-a', '-F',
+    '#{session_name}:#{window_id}:#{window_name}:#{@workspace_agent_id}' }
+end
+
+local function remember_windows()
+  local result = vim.system(window_snapshot(), { text = true }):wait(1000)
+  if result then window_signature = result.code == 0 and result.stdout or '' end
+end
+
+local function watch_windows()
+  window_poller = uv.new_timer()
+  window_poller:start(2500, 2500, function()
+    vim.schedule(function()
+      if not window_poller or window_poll_pending then return end
+      window_poll_pending = true
+      vim.system(window_snapshot(), { text = true }, function(result)
+        vim.schedule(function()
+          window_poll_pending = false
+          if not window_poller then return end
+          local current = result.code == 0 and result.stdout or ''
+          if current ~= window_signature then
+            window_signature = current
+            refresh()
+          end
+        end)
+      end)
+    end)
+  end)
 end
 
 local function ensure_socket_dir()
@@ -154,7 +200,7 @@ local function agent_priority(agent)
   return best
 end
 
-local function refresh()
+refresh = function()
   if not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then return end
   rows = { [1] = { kind = 'toggle' } }
   if sidebar_collapsed then
@@ -176,6 +222,7 @@ local function refresh()
     vim.api.nvim_buf_clear_namespace(sidebar_buf, sidebar_ns, 0, -1)
     vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, 0, 0,
       { end_col = #marker, hl_group = marker:find('!', 1, true) and 'WorkspacePocAttention' or 'WorkspacePocHeader' })
+    remember_windows()
     return
   end
   local lines = {
@@ -229,21 +276,30 @@ local function refresh()
       for _, item in ipairs(group.workspaces) do
         local workspace_line = #lines + 1
         rows[workspace_line] = { kind = 'workspace', item = item, git = group.git, name = group.name }
-        local editor_alive = socket_alive(item.socket)
+        local editor_exists = agents.has_editor(item)
+        local editor_alive = editor_exists and socket_alive(item.socket)
         local marker = item.id == active_id and '●' or editor_alive and '○' or '×'
         lines[workspace_line] = '    ' .. marker .. ' ' .. fit(item.label, 22)
         styles[workspace_line] = item.id == active_id and 'WorkspacePocActive'
           or editor_alive and 'WorkspacePocMuted' or 'WorkspacePocError'
-        local editor_line = #lines + 1
-        rows[editor_line] = { kind = 'editor', item = item, git = group.git, name = group.name }
-        lines[editor_line] = string.format('      %s Editor', editor_alive and '○' or '×')
-        styles[editor_line] = editor_alive and 'WorkspacePocMuted' or 'WorkspacePocError'
+        if editor_exists then
+          local editor_line = #lines + 1
+          rows[editor_line] = { kind = 'editor', item = item, git = group.git, name = group.name }
+          lines[editor_line] = string.format('      %s Editor', editor_alive and '○' or '×')
+          styles[editor_line] = editor_alive and 'WorkspacePocMuted' or 'WorkspacePocError'
+        end
         for _, agent in ipairs(item.agent_states) do
           local display = agent_display[agent.status] or agent_display.unknown
           local agent_line = #lines + 1
           rows[agent_line] = { kind = 'agent', item = item, agent_id = agent.id }
-          lines[agent_line] = fit(string.format('     %s %s #%s %s', display[1], agent.provider,
-            agent.id:sub(-4), display[2]), 28)
+          if type(agent.name) == 'string' then
+            local prefix = '     ' .. display[1] .. ' '
+            local suffix = ' · ' .. agent.provider
+            lines[agent_line] = prefix .. fit(agent.name, 28 - vim.fn.strdisplaywidth(prefix .. suffix)) .. suffix
+          else
+            lines[agent_line] = fit(string.format('     %s %s #%s %s', display[1], agent.provider,
+              agent.id:sub(-4), display[2]), 28)
+          end
           styles[agent_line] = status_highlight(agent.status)
           local children_by_parent = {}
           local child_ids = {}
@@ -297,6 +353,7 @@ local function refresh()
     vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, line - 1, 0,
       { end_col = #lines[line], hl_group = group })
   end
+  remember_windows()
 end
 
 local function focus_viewport()
@@ -336,7 +393,7 @@ local function switch(item, target)
   if not item then return end
   if not viewport_win or not vim.api.nvim_win_is_valid(viewport_win) then return end
   if target == 'editor' then
-    agents.editor(item)
+    if agents.has_editor(item) then agents.editor(item) end
   elseif target then
     agents.attach(item, target)
   end
@@ -410,17 +467,26 @@ end
 local function open_agent(name)
   local item = selected_workspace()
   if not item then return vim.notify('Select a workspace or project', vim.log.levels.WARN) end
-  local function start(provider)
+  local function start(provider, session_name)
     if not provider then return end
     local ok, err = pcall(function()
-      local agent_id = agents.start(item, provider)
-      switch(item, agent_id)
+      agents.start(item, provider, session_name)
+      switch(item)
     end)
     if not ok then return vim.notify(err, vim.log.levels.ERROR) end
   end
-  if name then return start(name) end
+  local function prompt_name(provider)
+    if not provider then return end
+    if not vim.tbl_contains(agents.available(), provider) then
+      return vim.notify('Unknown agent provider: ' .. provider, vim.log.levels.ERROR)
+    end
+    snacks.input({ prompt = 'Agent session name:', default = agents.default_name(item, provider) }, function(value)
+      if value ~= nil then start(provider, value) end
+    end)
+  end
+  if name then return prompt_name(name) end
   local available = agents.available()
-  vim.ui.select(available, { prompt = 'Agent provider:' }, start)
+  snacks.picker.select(available, { prompt = 'Agent provider:' }, prompt_name)
 end
 
 M.register_agent_provider = agents.register
@@ -569,6 +635,7 @@ end
 function M.setup()
   assert(vim.fn.executable('tmux') == 1, 'workspace proof of concept requires tmux')
   setup_highlights()
+  setup_snacks()
   ensure_socket_dir()
   agents.setup { socket_dir = socket_dir, tmux = tmux, on_change = refresh }
   vim.o.number = false
@@ -651,10 +718,12 @@ function M.setup()
     { nargs = '?', complete = function() return agents.available() end })
   vim.api.nvim_create_autocmd('VimResized', { callback = function() refresh() end })
   vim.api.nvim_create_autocmd('VimLeavePre', { callback = function()
+    if window_poller then window_poller:stop(); window_poller:close(); window_poller = nil end
     agents.close()
     detach_viewport()
   end })
   refresh()
+  watch_windows()
 end
 
 return M

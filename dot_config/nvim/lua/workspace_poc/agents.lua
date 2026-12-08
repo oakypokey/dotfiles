@@ -28,12 +28,19 @@ local function state_path(item, agent_id)
 end
 
 local function windows(item)
-  local result = tmux { 'list-windows', '-t', item.name, '-F', '#{window_name}' }
+  local result = tmux { 'list-windows', '-t', item.name, '-F', '#{window_name}\t#{@workspace_agent_id}' }
   local names = {}
   if result.code == 0 then
-    for name in result.stdout:gmatch('[^\n]+') do names[name] = true end
+    for line in result.stdout:gmatch('[^\n]+') do
+      local name, id = line:match('^([^\t]+)\t(.*)$')
+      if name then names[name] = id ~= '' and id or true end
+    end
   end
   return names
+end
+
+local function owns_window(names, window, agent_id)
+  return names[window] == agent_id or (window == 'agent-' .. agent_id and names[window] == true)
 end
 
 local function read_state(path)
@@ -45,6 +52,17 @@ end
 
 local function process_alive(state)
   return state.running and type(state.pid) == 'number' and uv.kill(state.pid, 0) == 0
+end
+
+function M.has_editor(item)
+  return windows(item).editor ~= nil
+end
+
+function M.default_name(item, provider)
+  local names = windows(item)
+  local index = 1
+  while names['agent-' .. provider .. '-' .. index] do index = index + 1 end
+  return provider .. '-' .. index
 end
 
 function M.register(name, provider)
@@ -69,10 +87,6 @@ end
 function M.list(item)
   local names = windows(item)
   local known = {}
-  for window in pairs(names) do
-    local agent_id = window:match('^agent%-([%w_-]+)$')
-    if agent_id then known[agent_id] = true end
-  end
   local scan = uv.fs_scandir(state_dir)
   if scan then
     while true do
@@ -86,32 +100,40 @@ function M.list(item)
   for agent_id in pairs(known) do
     local state = read_state(state_path(item, agent_id)) or {}
     local provider = state.provider or agent_id:match('^(.-)%-%x%x%x%x%x%x%x%x$') or agent_id
-    local running = names['agent-' .. agent_id] == true or process_alive(state)
-    local status = state.status or (running and 'starting' or 'unknown')
-    if not running and state.running then status = 'disconnected' end
-    local children = {}
-    for id, child in pairs(state.subagents or {}) do
-      children[#children + 1] = {
-        id = id,
-        label = child.type or 'subagent',
-        status = status == 'disconnected' and child.status == 'working' and 'disconnected'
-          or child.status or 'unknown',
-        parent_id = child.parent_id,
+    local window = state.window or 'agent-' .. agent_id
+    local running = owns_window(names, window, agent_id)
+      or (state.origin == 'child' and names.editor and process_alive(state))
+    if running then
+      local status = state.status or 'starting'
+      local children = {}
+      for id, child in pairs(state.subagents or {}) do
+        children[#children + 1] = {
+          id = id,
+          label = child.type or 'subagent',
+          status = status == 'disconnected' and child.status == 'working' and 'disconnected'
+            or child.status or 'unknown',
+          parent_id = child.parent_id,
+        }
+      end
+      table.sort(children, function(a, b) return a.id < b.id end)
+      result[#result + 1] = {
+        id = agent_id,
+        name = state.name,
+        provider = provider,
+        status = status,
+        running = running,
+        sequence = state.sequence,
+        updated_at = state.updated_at,
+        children = children,
       }
     end
-    table.sort(children, function(a, b) return a.id < b.id end)
-    result[#result + 1] = {
-      id = agent_id,
-      provider = provider,
-      status = status,
-      running = running,
-      sequence = state.sequence,
-      updated_at = state.updated_at,
-      children = children,
-    }
   end
   table.sort(result, function(a, b)
-    if a.provider == b.provider then return a.id < b.id end
+    if a.provider == b.provider then
+      local a_label = type(a.name) == 'string' and a.name:lower() or a.id
+      local b_label = type(b.name) == 'string' and b.name:lower() or b.id
+      return a_label == b_label and a.id < b.id or a_label < b_label
+    end
     return a.provider < b.provider
   end)
   return result
@@ -119,12 +141,13 @@ end
 
 function M.attach(item, agent_id)
   assert(agent_id:match('^[%w_-]+$'), 'invalid agent ID')
-  if windows(item)['agent-' .. agent_id] then
-    local result = tmux { 'select-window', '-t', item.name .. ':agent-' .. agent_id }
+  local state = read_state(state_path(item, agent_id)) or {}
+  local window = state.window or 'agent-' .. agent_id
+  if owns_window(windows(item), window, agent_id) then
+    local result = tmux { 'select-window', '-t', item.name .. ':' .. window }
     assert(result.code == 0, result.stderr)
     return
   end
-  local state = read_state(state_path(item, agent_id)) or {}
   assert(state.origin == 'child' and process_alive(state), 'agent is not running: ' .. agent_id)
   local provider = assert(state.provider, 'child agent provider is missing')
   M.editor(item)
@@ -142,12 +165,19 @@ function M.editor(item)
   assert(result.code == 0, result.stderr)
 end
 
-function M.start(item, name)
+function M.start(item, name, session_name)
   local provider = assert(providers[name], 'unknown agent provider: ' .. name)
+  local label = session_name and vim.trim(session_name) or nil
+  if label then
+    assert(#label > 0 and #label <= 40 and label:match('^[%w][%w _%-]*$'),
+      'agent name must be 1-40 letters, numbers, spaces, hyphens, or underscores')
+  end
   local python = vim.fn.exepath('python3')
   assert(python ~= '' and uv.fs_stat(script), 'workspace agent event recorder requires Python 3')
   local run_id = vim.fn.sha256(item.id .. name .. tostring(uv.hrtime())):sub(1, 24)
   local agent_id = name .. '-' .. run_id:sub(1, 8)
+  local window = label and ('agent-' .. label:lower():gsub('[ _]+', '-')) or ('agent-' .. agent_id)
+  assert(not windows(item)[window], 'agent name is already in use: ' .. (label or agent_id))
   local path = state_path(item, agent_id)
   assert(not uv.fs_stat(path), 'agent ID collision: ' .. agent_id)
   local context = { workspace = item, python = python, script = script }
@@ -161,7 +191,9 @@ function M.start(item, name)
     'NVIM_WORKSPACE_AGENT_RUN_ID=' .. run_id,
     'NVIM_WORKSPACE_AGENT_PROVIDER=' .. name,
     'NVIM_WORKSPACE_AGENT_ID=' .. agent_id,
+    'NVIM_WORKSPACE_AGENT_WINDOW=' .. window,
   }
+  if label then command[#command + 1] = 'NVIM_WORKSPACE_AGENT_NAME=' .. label end
   for key, value in pairs(extra_env) do
     assert(type(key) == 'string' and key:match('^[A-Z][A-Z0-9_]*$') and type(value) == 'string',
       'invalid agent environment variable')
@@ -171,10 +203,13 @@ function M.start(item, name)
   vim.list_extend(command, agent_command)
   local quoted = {}
   for _, part in ipairs(command) do quoted[#quoted + 1] = vim.fn.shellescape(part) end
-  local result = tmux { 'new-window', '-d', '-t', item.name, '-n', 'agent-' .. agent_id, '-c', item.path,
+  local result = tmux { 'new-window', '-d', '-t', item.name, '-n', window, '-c', item.path,
     table.concat(quoted, ' ') }
   assert(result.code == 0, result.stderr)
-  M.attach(item, agent_id)
+  result = tmux { 'set-option', '-w', '-t', item.name .. ':' .. window, '@workspace_agent_id', agent_id }
+  assert(result.code == 0, result.stderr)
+  result = tmux { 'select-window', '-t', item.name .. ':' .. window }
+  assert(result.code == 0, result.stderr)
   return agent_id
 end
 

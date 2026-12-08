@@ -210,17 +210,92 @@ if stage == 'create' then
     end
   end
   assert(selected, 'agent row is missing from sidebar')
-  local old_select = vim.ui.select
-  local picker_seen = false
-  vim.ui.select = function(choices, opts)
-    picker_seen = opts.prompt == 'Agent provider:' and vim.tbl_contains(choices, 'claude') and
-      vim.tbl_contains(choices, 'codex') and vim.tbl_contains(choices, 'opencode')
-  end
   for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(sidebar_buf, 'n')) do
     if mapping.lhs == 'A' then mapping.callback(); break end
   end
-  vim.ui.select = old_select
-  assert(picker_seen, 'A did not open the provider picker')
+  local picker = _G.workspace_poc_test_picker
+  assert(picker and picker.opts.prompt == 'Agent provider:' and
+    vim.tbl_contains(picker.choices, 'claude') and vim.tbl_contains(picker.choices, 'codex') and
+    vim.tbl_contains(picker.choices, 'opencode'), 'A did not open the Snacks provider picker')
+  picker.callback('fake')
+  local input = _G.workspace_poc_test_input
+  assert(input and input.opts.prompt == 'Agent session name:' and input.opts.default == 'fake-1',
+    'Snacks did not prompt for a suggested agent name')
+  input.callback('review session')
+  local named_id
+  assert(vim.wait(2000, function()
+    for _, agent in ipairs(agent_manager.list(agent_item)) do
+      if agent.name == 'review session' then named_id = agent.id; return true end
+    end
+    return false
+  end, 25), 'named agent did not appear in workspace')
+  local named_window = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'list-windows', '-t', agent_item.name, '-F', '#{window_name}' }, { text = true }):wait()
+  assert(named_window.stdout:find('agent-review-session', 1, true), 'tmux agent window did not use its name')
+  assert(not pcall(agent_manager.start, agent_item, 'fake', 'review session'), 'duplicate agent name was accepted')
+  local named_state = root .. '/sockets/agents/' .. id .. '--' .. named_id .. '.json'
+  local removed = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'kill-window', '-t', agent_item.name .. ':agent-review-session' }, { text = true }):wait()
+  assert(removed.code == 0, removed.stderr)
+  assert(vim.uv.fs_stat(named_state), 'named agent state was unexpectedly deleted')
+  assert(vim.wait(4500, function()
+    for _, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
+      if line:find('review session', 1, true) then return false end
+    end
+    return true
+  end, 100), 'closed agent window remained in workspace')
+  local reused_id = agent_manager.start(agent_item, 'fake', 'review session')
+  assert(reused_id ~= named_id, 'reused agent name inherited an old run ID')
+  assert(vim.wait(2000, function()
+    local count = 0
+    for _, agent in ipairs(agent_manager.list(agent_item)) do
+      if agent.name == 'review session' then
+        count = count + 1
+        assert(agent.id == reused_id, 'stale agent state matched the reused window name')
+      end
+    end
+    return count == 1
+  end, 25), 'reused agent name created duplicate sidebar rows')
+  assert(not pcall(agent_manager.start, agent_item, 'fake', 'review-session'),
+    'agent names that map to the same tmux window were accepted')
+  assert(not pcall(agent_manager.start, agent_item, 'fake', 'bad;name'), 'unsafe agent name was accepted')
+  removed = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'kill-window', '-t', agent_item.name .. ':agent-review-session' }, { text = true }):wait()
+  assert(removed.code == 0, removed.stderr)
+  vim.cmd.WorkspacePocRefresh()
+  local ghost = root .. '/ghost'
+  assert(vim.uv.fs_mkdir(ghost, 448))
+  local ghost_id = vim.fn.sha256(assert(vim.uv.fs_realpath(ghost))):sub(1, 12)
+  local ghost_session = 'ws-' .. ghost_id
+  local created_ghost = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'new-session', '-d', '-s', ghost_session, '-n', 'editor', '-c', ghost, 'sleep 30' }, { text = true }):wait()
+  assert(created_ghost.code == 0, created_ghost.stderr)
+  local extra_window = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'new-window', '-d', '-t', ghost_session, '-n', 'terminal', '-c', ghost, 'sleep 30' }, { text = true }):wait()
+  assert(extra_window.code == 0, extra_window.stderr)
+  local metadata = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'set-option', '-t', ghost_session, '@workspace_path', ghost }, { text = true }):wait()
+  assert(metadata.code == 0, metadata.stderr)
+  vim.cmd.WorkspacePocRefresh()
+  local function ghost_editor_visible()
+    local lines = vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)
+    for index, line in ipairs(lines) do
+      if line:find(' ghost', 1, true) then
+        return (lines[index + 1] or ''):find('Editor', 1, true) ~= nil
+      end
+    end
+    return nil
+  end
+  assert(ghost_editor_visible(), 'editor window was not discovered')
+  local closed_editor = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'kill-window', '-t', ghost_session .. ':editor' }, { text = true }):wait()
+  assert(closed_editor.code == 0, closed_editor.stderr)
+  assert(vim.wait(4500, function() return ghost_editor_visible() == false end, 100),
+    'missing editor window remained in workspace')
+  local removed_ghost = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'kill-session', '-t', ghost_session }, { text = true }):wait()
+  assert(removed_ghost.code == 0, removed_ghost.stderr)
+  vim.cmd.WorkspacePocRefresh()
   local state_path = root .. '/sockets/agents/' .. id .. '--' .. first_agent .. '.json'
   assert(vim.wait(2000, function() return vim.uv.fs_stat(state_path) ~= nil end, 25), 'agent state was not written')
   local state = vim.json.decode(table.concat(vim.fn.readfile(state_path), '\n'))

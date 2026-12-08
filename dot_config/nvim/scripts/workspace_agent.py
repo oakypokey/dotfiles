@@ -44,7 +44,10 @@ def update(status=None, *, fresh=False, require_running=False, subagent=None, **
             return
         if fresh or previous.get("run_id") != run_id:
             previous = {"run_id": run_id, "provider": provider,
-                        "id": os.environ.get("NVIM_WORKSPACE_AGENT_ID", provider), "sequence": 0}
+                        "id": os.environ.get("NVIM_WORKSPACE_AGENT_ID", provider),
+                        "name": os.environ.get("NVIM_WORKSPACE_AGENT_NAME"),
+                        "window": os.environ.get("NVIM_WORKSPACE_AGENT_WINDOW"),
+                        "sequence": 0}
         next_state = dict(previous)
         next_state.update(fields)
         if status is not None:

@@ -34,7 +34,9 @@ WORKSPACE_POC_TEST_FILE="$repo_root/tests/plugin_loader.lua" \
 
 for stage in create reopen; do
   WORKSPACE_POC_TEST_STAGE="$stage" WORKSPACE_POC_TEST_FILE="$repo_root/tests/workspace_poc.lua" \
-    nvim --headless --cmd "set rtp^=$config" -u "$config/init.lua" \
+    nvim --headless --cmd "set rtp^=$config" \
+    --cmd "lua package.preload.snacks = function() return dofile('$repo_root/tests/mock_snacks.lua') end" \
+    -u "$config/init.lua" \
     "+luafile $repo_root/tests/run_nvim.lua"
 done
 
