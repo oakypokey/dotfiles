@@ -183,6 +183,7 @@ local function refresh()
     '  [a] Add   [w] Worktree',
     '  [A] Agent [e] Editor',
     '  [r] Refresh [b] Fold',
+    '  : Parent   :: Child',
     '  ────────────────────────',
   }
   local styles = {
@@ -190,7 +191,8 @@ local function refresh()
     [2] = 'WorkspacePocHint',
     [3] = 'WorkspacePocHint',
     [4] = 'WorkspacePocHint',
-    [5] = 'WorkspacePocMuted',
+    [5] = 'WorkspacePocHint',
+    [6] = 'WorkspacePocMuted',
   }
   local found = sessions()
   local groups = {}
@@ -373,6 +375,14 @@ local function switch(item, target)
     vim.cmd.stopinsert()
     if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then vim.api.nvim_set_current_win(sidebar_win) end
   end, { buffer = viewport_buf, desc = 'Focus workspace sidebar' })
+  vim.keymap.set('t', ':', function()
+    vim.cmd.stopinsert()
+    if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then
+      vim.api.nvim_set_current_win(sidebar_win)
+      vim.api.nvim_feedkeys(':', 'n', false)
+    end
+  end, { buffer = viewport_buf, desc = 'Open parent command line' })
+  vim.keymap.set('t', '<C-g>:', ':', { buffer = viewport_buf, desc = 'Send literal colon to child' })
   focus_viewport()
   refresh()
 end
@@ -535,6 +545,27 @@ local function status()
   end
 end
 
+local function send_child_command(command)
+  local item
+  for _, found in ipairs(sessions()) do
+    if found.id == active_id then item = found; break end
+  end
+  if not item then return vim.notify('No active child workspace', vim.log.levels.WARN) end
+  local selected, select_err = pcall(agents.editor, item)
+  if not selected then return vim.notify(select_err, vim.log.levels.ERROR) end
+  local ok, channel = pcall(vim.fn.sockconnect, 'pipe', item.socket, { rpc = true })
+  if not ok or channel <= 0 then return vim.notify('Child RPC socket unavailable', vim.log.levels.ERROR) end
+  local success, err = pcall(vim.rpcrequest, channel, 'nvim_exec_lua', [[
+    local command = ...
+    vim.schedule(function()
+      local ok, result = pcall(vim.cmd, command)
+      if not ok then vim.notify('Child command failed: ' .. tostring(result), vim.log.levels.ERROR) end
+    end)
+  ]], { command })
+  vim.fn.chanclose(channel)
+  if not success then vim.notify('Child RPC failed: ' .. tostring(err), vim.log.levels.ERROR) end
+end
+
 function M.setup()
   assert(vim.fn.executable('tmux') == 1, 'workspace proof of concept requires tmux')
   setup_highlights()
@@ -562,6 +593,20 @@ function M.setup()
   vim.api.nvim_set_current_win(sidebar_win)
   vim.keymap.set('n', '<CR>', function() activate_row(vim.api.nvim_win_get_cursor(0)[1]) end,
     { buffer = sidebar_buf, desc = 'Open project or attach workspace' })
+  vim.keymap.set('c', '<CR>', function()
+    if vim.fn.getcmdtype() ~= ':' then return '<CR>' end
+    local command_line = vim.fn.getcmdline()
+    if command_line:sub(1, 1) ~= ':' then return '<CR>' end
+    local command = command_line:sub(2)
+    vim.schedule(function()
+      if vim.trim(command) == '' then
+        vim.notify('Type a child command after ::', vim.log.levels.WARN)
+      else
+        send_child_command(command)
+      end
+    end)
+    return '<C-c>'
+  end, { expr = true, desc = 'Send ::command to active child' })
   vim.keymap.set({ 'n', 't' }, '<LeftMouse>', function()
     local mouse = vim.fn.getmousepos()
     if mouse.winid == sidebar_win then

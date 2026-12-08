@@ -316,6 +316,34 @@ if stage == 'create' then
   assert(vim.wait(2000, function()
     return child(first, 'return vim.g.test_agent_focused == true')
   end, 50), 'agent row did not focus child-side terminal')
+  add(other)
+  local command_map
+  for _, mapping in ipairs(vim.api.nvim_get_keymap('c')) do
+    if mapping.lhs == '<CR>' then command_map = mapping.callback; break end
+  end
+  assert(command_map, 'child command-line routing is missing')
+  local original_type, original_line = vim.fn.getcmdtype, vim.fn.getcmdline
+  vim.fn.getcmdtype = function() return ':' end
+  vim.fn.getcmdline = function() return 'lua vim.g.workspace_poc_forwarded = true' end
+  assert(command_map() == '<CR>', 'ordinary parent command was intercepted')
+  vim.fn.getcmdline = function() return ':lua vim.g.workspace_poc_forwarded = true' end
+  assert(command_map() == '<C-c>', '::command did not route to the child')
+  vim.fn.getcmdtype = function() return '/' end
+  assert(command_map() == '<CR>', 'search command line was intercepted')
+  vim.fn.getcmdtype, vim.fn.getcmdline = original_type, original_line
+  assert(vim.wait(2000, function()
+    return child(other, 'return vim.g.workspace_poc_forwarded == true')
+  end, 50), '::command did not execute in the active child')
+  assert(child(first, 'return vim.g.workspace_poc_forwarded == nil') and
+    vim.g.workspace_poc_forwarded == nil, '::command leaked into another editor')
+  local terminal_colon, literal_colon
+  for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(vim.api.nvim_win_get_buf(viewport), 't')) do
+    if mapping.lhs == ':' then terminal_colon = mapping.callback end
+    if mapping.lhs == '<C-G>:' then literal_colon = mapping.rhs end
+  end
+  assert(terminal_colon and literal_colon == ':', 'terminal colon mappings are missing')
+  terminal_colon()
+  assert(vim.api.nvim_get_current_win() == sidebar, 'terminal colon did not focus parent')
   print('create/switch/RPC/unsaved buffer: ok')
 else
   local sidebar
