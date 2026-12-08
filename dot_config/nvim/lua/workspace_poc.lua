@@ -23,6 +23,10 @@ local window_poll_pending = false
 local window_signature
 local refresh
 local sidebar_ns = vim.api.nvim_create_namespace('workspace_poc_sidebar')
+local marquee_timer
+local marquee_tick = 0
+local marquee_rows = {}
+local agent_symbol = '◆'
 
 local highlight_links = {
   Header = 'Title',
@@ -62,6 +66,46 @@ local function fit(text, width)
     clipped = clipped .. next_char
   end
   return clipped .. '…'
+end
+
+local function marquee_offset(text, width, tick)
+  local last = 0
+  while vim.fn.strdisplaywidth(vim.fn.strcharpart(text, last)) > width do last = last + 1 end
+  local pause = 4
+  local cycle = 2 * last + 2 * pause
+  local position = tick % cycle
+  if position < pause then return 0 end
+  if position < pause + last then return position - pause + 1 end
+  if position < 2 * pause + last then return last end
+  return 2 * last + 2 * pause - position - 1
+end
+
+local function marquee_text(text, width, tick)
+  if vim.fn.strdisplaywidth(text) <= width then return text end
+  return fit(vim.fn.strcharpart(text, marquee_offset(text, width, tick)), width)
+end
+
+local function animate_sidebar()
+  if sidebar_collapsed or not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then return end
+  marquee_tick = marquee_tick + 1
+  for line, row in pairs(marquee_rows) do
+    local value = row.prefix .. marquee_text(row.label, row.width, marquee_tick)
+    if vim.api.nvim_buf_get_lines(sidebar_buf, line - 1, line, false)[1] ~= value then
+      vim.bo[sidebar_buf].modifiable = true
+      vim.api.nvim_buf_set_lines(sidebar_buf, line - 1, line, false, { value })
+      vim.bo[sidebar_buf].modifiable = false
+      vim.api.nvim_buf_clear_namespace(sidebar_buf, sidebar_ns, line - 1, line)
+      if row.style then
+        vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, line - 1, 0,
+          { end_col = #value, hl_group = row.style })
+      end
+      if row.marker_style then
+        local column = assert(value:find(agent_symbol, 1, true)) - 1
+        vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, line - 1, column,
+          { end_col = column + #agent_symbol, hl_group = row.marker_style })
+      end
+    end
+  end
 end
 
 local function status_highlight(status)
@@ -166,8 +210,6 @@ local function project_for(path)
   return parent, vim.fn.fnamemodify(parent, ':t'), vim.fn.fnamemodify(path, ':t'), false, parent
 end
 
-local agent_symbol = '◆'
-
 local function observe_agent(item, agent)
   local key = item.id .. '--' .. agent.id
   local sequence = agent.sequence or 0
@@ -196,6 +238,8 @@ end
 refresh = function()
   if not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then return end
   rows = { [1] = { kind = 'toggle' } }
+  marquee_tick = 0
+  marquee_rows = {}
   if sidebar_collapsed then
     local marker = ' ›'
     for _, item in ipairs(sessions()) do
@@ -273,8 +317,13 @@ refresh = function()
         local editor_exists = agents.has_editor(item)
         local editor_alive = editor_exists and socket_alive(item.socket)
         local marker = item.id == active_id and '●' or '○'
-        lines[workspace_line] = '    ' .. marker .. ' ' .. fit(item.label, 22)
+        local workspace_prefix = '    ' .. marker .. ' '
+        lines[workspace_line] = workspace_prefix .. marquee_text(item.label, 22, marquee_tick)
         styles[workspace_line] = item.id == active_id and 'WorkspacePocActive' or 'WorkspacePocMuted'
+        if vim.fn.strdisplaywidth(item.label) > 22 then
+          marquee_rows[workspace_line] = { prefix = workspace_prefix, label = item.label, width = 22,
+            style = styles[workspace_line] }
+        end
         if editor_exists then
           local editor_line = #lines + 1
           rows[editor_line] = { kind = 'editor', item = item, git = group.git, name = group.name }
@@ -284,10 +333,15 @@ refresh = function()
         for _, agent in ipairs(item.agent_states) do
           local agent_line = #lines + 1
           rows[agent_line] = { kind = 'agent', item = item, agent_id = agent.id }
-          local label = type(agent.name) == 'string' and agent.name
-            or string.format('%s #%s', agent.provider, agent.id:sub(-4))
-          lines[agent_line] = '     ' .. agent_symbol .. ' ' .. fit(label, 21)
+          local label = type(agent.name) == 'string' and agent.name or '#' .. agent.id:sub(-4)
+          local agent_prefix = '     ' .. agent_symbol .. ' ' .. agent.provider .. ': '
+          local label_width = math.max(1, 28 - vim.fn.strdisplaywidth(agent_prefix))
+          lines[agent_line] = agent_prefix .. marquee_text(label, label_width, marquee_tick)
           agent_markers[agent_line] = status_highlight(agent.status)
+          if vim.fn.strdisplaywidth(label) > label_width then
+            marquee_rows[agent_line] = { prefix = agent_prefix, label = label, width = label_width,
+              marker_style = agent_markers[agent_line] }
+          end
           local children_by_parent = {}
           local child_ids = {}
           for _, child in ipairs(agent.children) do child_ids[child.id] = true end
@@ -734,11 +788,14 @@ function M.setup()
   vim.api.nvim_create_autocmd('VimResized', { callback = function() refresh() end })
   vim.api.nvim_create_autocmd('VimLeavePre', { callback = function()
     if window_poller then window_poller:stop(); window_poller:close(); window_poller = nil end
+    if marquee_timer then marquee_timer:stop(); marquee_timer:close(); marquee_timer = nil end
     agents.close()
     detach_viewport()
   end })
   refresh()
   watch_windows()
+  marquee_timer = uv.new_timer()
+  marquee_timer:start(400, 400, function() vim.schedule(animate_sidebar) end)
 end
 
 return M

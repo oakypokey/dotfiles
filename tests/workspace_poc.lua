@@ -204,13 +204,13 @@ if stage == 'create' then
   assert(active_window(other_id) == 'editor', 'workspace click did not select its editor')
   assert(attached_session() == 'ws-' .. other_id,
     'workspace click did not attach the correct project')
-  click_sidebar('fake #' .. first_agent:sub(-4))
+  click_sidebar('fake: #' .. first_agent:sub(-4))
   assert(active_window(id) == 'agent-' .. first_agent, 'agent click did not select its window')
   assert(attached_session() == 'ws-' .. id,
     'agent click did not attach its workspace')
   click_sidebar('Editor', 'main')
   assert(active_window(id) == 'editor', 'editor row did not select the child editor')
-  click_sidebar('fake #' .. first_agent:sub(-4))
+  click_sidebar('fake: #' .. first_agent:sub(-4))
   click_sidebar('main')
   assert(active_window(id) == 'editor', 'workspace row did not return to editor')
   click_sidebar('[a] Add')
@@ -221,7 +221,7 @@ if stage == 'create' then
   vim.cmd.WorkspacePocRefresh()
   local selected = false
   for line, value in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
-    if value:find('fake #', 1, true) then
+    if value:find('fake: #', 1, true) then
       vim.api.nvim_win_set_cursor(sidebar, { line, 0 })
       selected = true
       break
@@ -250,7 +250,7 @@ if stage == 'create' then
   assert(vim.wait(2000, function()
     for _, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
       if line:find('review session', 1, true) then
-        assert(vim.trim(line) == '◆ review session', 'named agent row contains extra labels')
+        assert(vim.trim(line) == '◆ fake: review session', 'named agent row lacks provider prefix')
         return true
       end
     end
@@ -259,6 +259,30 @@ if stage == 'create' then
   local named_window = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
     'list-windows', '-t', agent_item.name, '-F', '#{window_name}' }, { text = true }):wait()
   assert(named_window.stdout:find('agent-review-session', 1, true), 'tmux agent window did not use its name')
+  local long_name = 'workspace name longer than the sidebar'
+  local long_id = agent_manager.start(agent_item, 'fake', long_name)
+  local function long_agent_line()
+    for _, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
+      if line:find('◆ fake: workspace', 1, true) then return line end
+    end
+  end
+  assert(vim.wait(2000, function() return long_agent_line() ~= nil end, 25), 'long agent row is missing')
+  local first_long_line = long_agent_line()
+  assert(vim.wait(3500, function()
+    for _, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
+      if line:find('◆ fake: ', 1, true) and line ~= first_long_line and
+          line:find('◆ fake: #', 1, true) == nil and line:find('review session', 1, true) == nil then
+        return true
+      end
+    end
+  end, 50), 'long agent name did not scroll')
+  assert(sidebar_status(sidebar_buf, '◆ fake: ', 'WorkspacePocStarting'),
+    'scrolling removed the agent status colour')
+  local removed_long = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'kill-window', '-t', agent_item.name .. ':agent-workspace-name-longer-than-the-sidebar' },
+    { text = true }):wait()
+  assert(removed_long.code == 0, removed_long.stderr)
+  assert(long_id, 'long agent failed to start')
   assert(not pcall(agent_manager.start, agent_item, 'fake', 'review session'), 'duplicate agent name was accepted')
   local named_state = root .. '/sockets/agents/' .. id .. '--' .. named_id .. '.json'
   local removed = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
@@ -352,6 +376,36 @@ if stage == 'create' then
   local removed_ghost = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
     'kill-session', '-t', ghost_session }, { text = true }):wait()
   assert(removed_ghost.code == 0, removed_ghost.stderr)
+  local long_path = root .. '/workspace-name-that-is-too-long-for-the-parent-sidebar'
+  assert(vim.uv.fs_mkdir(long_path, 448))
+  local long_session = 'ws-' .. vim.fn.sha256(assert(vim.uv.fs_realpath(long_path))):sub(1, 12)
+  local created_long = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'new-session', '-d', '-s', long_session, '-n', 'terminal', '-c', long_path, 'sleep 30' },
+    { text = true }):wait()
+  assert(created_long.code == 0, created_long.stderr)
+  local long_metadata = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'set-option', '-t', long_session, '@workspace_path', long_path }, { text = true }):wait()
+  assert(long_metadata.code == 0, long_metadata.stderr)
+  vim.cmd.WorkspacePocRefresh()
+  local workspace_scroll_line
+  for index, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
+    if line:find('    ○ workspace-', 1, true) then
+      workspace_scroll_line = index
+      break
+    end
+  end
+  assert(workspace_scroll_line, 'long workspace row is missing')
+  local first_workspace_line = vim.api.nvim_buf_get_lines(sidebar_buf, workspace_scroll_line - 1,
+    workspace_scroll_line, false)[1]
+  assert(vim.wait(3500, function()
+    local line = vim.api.nvim_buf_get_lines(sidebar_buf, workspace_scroll_line - 1,
+      workspace_scroll_line, false)[1]
+    return line ~= first_workspace_line and line:find('    ○ ', 1, true) and
+      vim.fn.strdisplaywidth(line) <= 28
+  end, 50), 'long workspace name did not scroll')
+  local removed_long_session = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'kill-session', '-t', long_session }, { text = true }):wait()
+  assert(removed_long_session.code == 0, removed_long_session.stderr)
   vim.cmd.WorkspacePocRefresh()
   local state_path = root .. '/sockets/agents/' .. id .. '--' .. first_agent .. '.json'
   assert(vim.wait(2000, function() return vim.uv.fs_stat(state_path) ~= nil end, 25), 'agent state was not written')
@@ -378,7 +432,7 @@ if stage == 'create' then
     end
     return false
   end
-  local fake_label = '◆ fake #' .. first_agent:sub(-4)
+  local fake_label = '◆ fake: #' .. first_agent:sub(-4)
   emit('UserPromptSubmit')
   assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, fake_label, 'WorkspacePocWorking') end, 50),
     'parent missed working event')
@@ -423,7 +477,7 @@ if stage == 'create' then
     } })
   ]])
   assert(child_job > 0, 'child agent runner failed to start')
-  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, '◆ codex #odex', 'WorkspacePocStarting') end, 50),
+  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, '◆ codex: #odex', 'WorkspacePocStarting') end, 50),
     'parent missed agent running inside child')
   child(first, [[
     vim.opt.rtp:prepend(assert(vim.env.WORKSPACE_POC_TEST_CONFIG))
@@ -483,12 +537,12 @@ else
     end
   end
   assert(sidebar, 'reopened parent lost sidebar')
-  assert(sidebar_status(sidebar, '◆ fake #', 'WorkspacePocFinished'), 'reopened parent lost agent status')
+  assert(sidebar_status(sidebar, '◆ fake: #', 'WorkspacePocFinished'), 'reopened parent lost agent status')
   assert(sidebar_status(sidebar, '◆ Explore #c123', 'WorkspacePocFinished'),
     'reopened parent lost subagent')
   assert(sidebar_status(sidebar, '◆ Review #sted', 'WorkspacePocFinished'),
     'reopened parent lost nested subagent')
-  assert(sidebar_status(sidebar, '◆ codex #odex', 'WorkspacePocStarting'),
+  assert(sidebar_status(sidebar, '◆ codex: #odex', 'WorkspacePocStarting'),
     'reopened parent lost child agent status')
   local one = inspect(first)
   local two = inspect(second)
