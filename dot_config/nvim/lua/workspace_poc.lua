@@ -17,6 +17,44 @@ local rows = {}
 local collapsed = {}
 local sidebar_collapsed = false
 local agent_seen = {}
+local sidebar_ns = vim.api.nvim_create_namespace('workspace_poc_sidebar')
+
+local highlight_links = {
+  Header = 'Title',
+  Hint = 'Comment',
+  Project = 'Directory',
+  Active = 'Title',
+  Muted = 'Comment',
+  Working = 'DiagnosticInfo',
+  Attention = 'DiagnosticWarn',
+  Error = 'DiagnosticError',
+  Finished = 'String',
+}
+
+local function setup_highlights()
+  for name, link in pairs(highlight_links) do
+    vim.api.nvim_set_hl(0, 'WorkspacePoc' .. name, { default = true, link = link })
+  end
+end
+
+local function fit(text, width)
+  if vim.fn.strdisplaywidth(text) <= width then return text end
+  local clipped = ''
+  for index = 0, vim.fn.strchars(text) - 1 do
+    local next_char = vim.fn.strcharpart(text, index, 1)
+    if vim.fn.strdisplaywidth(clipped .. next_char .. '…') > width then break end
+    clipped = clipped .. next_char
+  end
+  return clipped .. '…'
+end
+
+local function status_highlight(status)
+  if status == 'awaiting_permission' then return 'WorkspacePocAttention' end
+  if status == 'error' or status == 'disconnected' then return 'WorkspacePocError' end
+  if status == 'working' then return 'WorkspacePocWorking' end
+  if status == 'turn_finished' then return 'WorkspacePocFinished' end
+  return 'WorkspacePocMuted'
+end
 
 local function tmux(args)
   local cmd = { 'tmux', '-L', socket_name }
@@ -135,14 +173,28 @@ local function refresh()
     vim.bo[sidebar_buf].modifiable = true
     vim.api.nvim_buf_set_lines(sidebar_buf, 0, -1, false, { marker })
     vim.bo[sidebar_buf].modifiable = false
+    vim.api.nvim_buf_clear_namespace(sidebar_buf, sidebar_ns, 0, -1)
+    vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, 0, 0,
+      { end_col = #marker, hl_group = marker:find('!', 1, true) and 'WorkspacePocAttention' or 'WorkspacePocHeader' })
     return
   end
-  local lines = { ' WORKSPACES     [‹]', ' a add  w worktree', ' A agent  e editor', ' b fold  r refresh', '' }
-  local project_lines = {}
-  local active_lines = {}
-  local attention_lines = {}
+  local lines = {
+    '  WORKSPACES             ‹',
+    '  [a] Add   [w] Worktree',
+    '  [A] Agent [e] Editor',
+    '  [r] Refresh [b] Fold',
+    '  ────────────────────────',
+  }
+  local styles = {
+    [1] = 'WorkspacePocHeader',
+    [2] = 'WorkspacePocHint',
+    [3] = 'WorkspacePocHint',
+    [4] = 'WorkspacePocHint',
+    [5] = 'WorkspacePocMuted',
+  }
   local found = sessions()
   local groups = {}
+  local total_agents, working_agents, attention_agents = 0, 0, 0
   for _, item in ipairs(found) do
     local key, name, label, is_git, main_path = project_for(item.path)
     if not groups[key] then groups[key] = { key = key, name = name, git = is_git, workspaces = {} } end
@@ -151,7 +203,11 @@ local function refresh()
     item.agent_states = agents.list(item)
     for _, agent in ipairs(item.agent_states) do
       observe_agent(item, agent)
-      groups[key].priority = math.max(groups[key].priority or 0, agent_priority(agent))
+      local priority = agent_priority(agent)
+      groups[key].priority = math.max(groups[key].priority or 0, priority)
+      total_agents = total_agents + 1
+      if priority == 2 then working_agents = working_agents + 1 end
+      if priority == 3 then attention_agents = attention_agents + 1 end
     end
     table.insert(groups[key].workspaces, item)
   end
@@ -162,9 +218,10 @@ local function refresh()
     group.attention = ({ [1] = '✓', [2] = '◉', [3] = '!' })[group.priority]
     local line = #lines + 1
     rows[line] = { kind = 'project', key = group.key, source = group.source, git = group.git, name = group.name }
-    lines[line] = string.format(' %s %s%s', collapsed[group.key] and '▸' or '▾', group.name,
-      group.attention and ' ' .. group.attention or '')
-    project_lines[#project_lines + 1] = line
+    local prefix = string.format('  %s ', collapsed[group.key] and '▸' or '▾')
+    local suffix = group.attention and ' ' .. group.attention or ''
+    lines[line] = prefix .. fit(group.name, 28 - vim.fn.strdisplaywidth(prefix .. suffix)) .. suffix
+    styles[line] = group.priority == 3 and 'WorkspacePocAttention' or 'WorkspacePocProject'
     if not collapsed[group.key] then
       table.sort(group.workspaces, function(a, b) return a.label < b.label end)
       for _, item in ipairs(group.workspaces) do
@@ -172,20 +229,20 @@ local function refresh()
         rows[workspace_line] = { kind = 'workspace', item = item, git = group.git, name = group.name }
         local editor_alive = socket_alive(item.socket)
         local marker = item.id == active_id and '●' or editor_alive and '○' or '×'
-        lines[workspace_line] = string.format('   %s %s', marker, item.label)
-        if item.id == active_id then active_lines[#active_lines + 1] = workspace_line end
+        lines[workspace_line] = '    ' .. marker .. ' ' .. fit(item.label, 22)
+        styles[workspace_line] = item.id == active_id and 'WorkspacePocActive'
+          or editor_alive and 'WorkspacePocMuted' or 'WorkspacePocError'
         local editor_line = #lines + 1
         rows[editor_line] = { kind = 'editor', item = item, git = group.git, name = group.name }
-        lines[editor_line] = string.format('     %s Editor', editor_alive and '○' or '×')
+        lines[editor_line] = string.format('      %s Editor', editor_alive and '○' or '×')
+        styles[editor_line] = editor_alive and 'WorkspacePocMuted' or 'WorkspacePocError'
         for _, agent in ipairs(item.agent_states) do
           local display = agent_display[agent.status] or agent_display.unknown
           local agent_line = #lines + 1
           rows[agent_line] = { kind = 'agent', item = item, agent_id = agent.id }
-          lines[agent_line] = string.format('     %s %s #%s %s', display[1], agent.provider,
-            agent.id:sub(-4), display[2])
-          if agent.status == 'awaiting_permission' or agent.status == 'error' then
-            attention_lines[#attention_lines + 1] = agent_line
-          end
+          lines[agent_line] = fit(string.format('     %s %s #%s %s', display[1], agent.provider,
+            agent.id:sub(-4), display[2]), 28)
+          styles[agent_line] = status_highlight(agent.status)
           local children_by_parent = {}
           local child_ids = {}
           for _, child in ipairs(agent.children) do child_ids[child.id] = true end
@@ -205,11 +262,9 @@ local function refresh()
                 local child_display = agent_display[child.status] or agent_display.unknown
                 local child_line = #lines + 1
                 rows[child_line] = { kind = 'subagent', item = item, agent_id = agent.id }
-                lines[child_line] = string.format('       %s%s %s #%s %s', prefix, branch,
-                  child.label, child.id:sub(-4), child_display[1])
-                if child.status == 'awaiting_permission' or child.status == 'error' then
-                  attention_lines[#attention_lines + 1] = child_line
-                end
+                lines[child_line] = fit(string.format('       %s%s %s #%s %s', prefix, branch,
+                  child.label, child.id:sub(-4), child_display[1]), 28)
+                styles[child_line] = status_highlight(child.status)
                 draw_children(child.id, prefix .. (index == #siblings and '  ' or '│ '), depth + 1)
               end
             end
@@ -220,18 +275,25 @@ local function refresh()
     end
     lines[#lines + 1] = ''
   end
-  if #found == 0 then lines[#lines + 1] = ' (no workspaces)' end
+  if #found == 0 then
+    lines[#lines + 1] = '  No workspaces yet'
+    styles[#lines] = 'WorkspacePocMuted'
+  else
+    lines[#lines + 1] = fit(string.format('  %d projects · %d spaces', #ordered, #found), 28)
+    styles[#lines] = 'WorkspacePocHint'
+    if total_agents > 0 then
+      lines[#lines + 1] = fit(string.format('  %d agents  ◉%d  !%d',
+        total_agents, working_agents, attention_agents), 28)
+      styles[#lines] = attention_agents > 0 and 'WorkspacePocAttention' or 'WorkspacePocHint'
+    end
+  end
   vim.bo[sidebar_buf].modifiable = true
   vim.api.nvim_buf_set_lines(sidebar_buf, 0, -1, false, lines)
   vim.bo[sidebar_buf].modifiable = false
-  for _, line in ipairs(project_lines) do
-    vim.api.nvim_buf_add_highlight(sidebar_buf, -1, 'Directory', line - 1, 0, -1)
-  end
-  for _, line in ipairs(active_lines) do
-    vim.api.nvim_buf_add_highlight(sidebar_buf, -1, 'Title', line - 1, 0, -1)
-  end
-  for _, line in ipairs(attention_lines) do
-    vim.api.nvim_buf_add_highlight(sidebar_buf, -1, 'DiagnosticWarn', line - 1, 0, -1)
+  vim.api.nvim_buf_clear_namespace(sidebar_buf, sidebar_ns, 0, -1)
+  for line, group in pairs(styles) do
+    vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, line - 1, 0,
+      { end_col = #lines[line], hl_group = group })
   end
 end
 
@@ -475,6 +537,7 @@ end
 
 function M.setup()
   assert(vim.fn.executable('tmux') == 1, 'workspace proof of concept requires tmux')
+  setup_highlights()
   ensure_socket_dir()
   agents.setup { socket_dir = socket_dir, tmux = tmux, on_change = refresh }
   vim.o.number = false
@@ -494,6 +557,8 @@ function M.setup()
   vim.wo[sidebar_win].number = false
   vim.wo[sidebar_win].signcolumn = 'no'
   vim.wo[sidebar_win].wrap = false
+  vim.wo[sidebar_win].cursorline = true
+  vim.wo[sidebar_win].fillchars = 'eob: '
   vim.api.nvim_set_current_win(sidebar_win)
   vim.keymap.set('n', '<CR>', function() activate_row(vim.api.nvim_win_get_cursor(0)[1]) end,
     { buffer = sidebar_buf, desc = 'Open project or attach workspace' })

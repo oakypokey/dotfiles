@@ -75,7 +75,9 @@ if stage == 'create' then
   end
   assert(project_count == 1 and main_count == 2 and feature_count == 1,
     'Git worktrees are not grouped under one project')
-  assert(vim.tbl_contains(sidebar_lines, ' ▾ other project'), 'independent Git project is missing')
+  assert(vim.tbl_contains(sidebar_lines, '  ▾ other project'), 'independent Git project is missing')
+  assert(vim.tbl_contains(sidebar_lines, '  2 projects · 3 spaces'), 'sidebar summary is missing')
+  assert(vim.wo[sidebar].cursorline, 'sidebar selection is not highlighted')
   local third = root .. '/three'
   local fourth = root .. '/four'
   local created = manager.create_worktree(first, 'feature-three', third, { new_branch = true })
@@ -177,7 +179,7 @@ if stage == 'create' then
     end, 25), 'sidebar click did not select row: ' .. needle)
     vim.wait(50)
   end
-  click_sidebar(' a add')
+  click_sidebar('[a] Add')
   assert(vim.api.nvim_get_current_win() == sidebar, 'sidebar click did not focus parent')
   click_sidebar('main', 'other project')
   assert(vim.api.nvim_get_current_win() == viewport, 'workspace click did not focus child')
@@ -193,7 +195,7 @@ if stage == 'create' then
   click_sidebar('fake #' .. first_agent:sub(-4))
   click_sidebar('main')
   assert(active_window(id) == 'editor', 'workspace row did not return to editor')
-  click_sidebar(' a add')
+  click_sidebar('[a] Add')
   assert(vim.api.nvim_get_current_win() == sidebar, 'empty sidebar click did not focus parent')
   local available = agent_manager.available()
   assert(vim.tbl_contains(available, 'codex') and vim.tbl_contains(available, 'claude') and
@@ -272,6 +274,11 @@ if stage == 'create' then
     'parent missed finished subagent')
   emit('Stop')
   assert(vim.wait(2000, function() return agent_row_status('fake', 'turn done') end, 50), 'parent missed done event')
+  for _, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
+    assert(vim.fn.strdisplaywidth(line) <= 28, 'sidebar row exceeds its width: ' .. line)
+  end
+  assert(#vim.api.nvim_buf_get_extmarks(sidebar_buf, -1, 0, -1, {}) > 0,
+    'sidebar highlight markers are missing')
   agent_manager.editor(agent_item)
   local child_job = child(first, [[
     local python = vim.fn.exepath('python3')
