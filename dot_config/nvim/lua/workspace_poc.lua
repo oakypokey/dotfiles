@@ -30,6 +30,7 @@ local highlight_links = {
   Project = 'Directory',
   Active = 'Title',
   Muted = 'Comment',
+  Starting = 'DiagnosticHint',
   Working = 'DiagnosticInfo',
   Attention = 'DiagnosticWarn',
   Error = 'DiagnosticError',
@@ -64,6 +65,7 @@ local function fit(text, width)
 end
 
 local function status_highlight(status)
+  if status == 'starting' then return 'WorkspacePocStarting' end
   if status == 'awaiting_permission' then return 'WorkspacePocAttention' end
   if status == 'error' or status == 'disconnected' then return 'WorkspacePocError' end
   if status == 'working' then return 'WorkspacePocWorking' end
@@ -164,17 +166,7 @@ local function project_for(path)
   return parent, vim.fn.fnamemodify(parent, ':t'), vim.fn.fnamemodify(path, ':t'), false, parent
 end
 
-local agent_display = {
-  starting = { '…', 'starting' },
-  idle = { '○', 'idle' },
-  working = { '◉', 'working' },
-  awaiting_permission = { '!', 'permission' },
-  turn_finished = { '✓', 'turn done' },
-  inactive = { '○', 'stopped' },
-  error = { '×', 'error' },
-  disconnected = { '×', 'disconnected' },
-  unknown = { '?', 'unknown' },
-}
+local agent_symbol = '◆'
 
 local function observe_agent(item, agent)
   local key = item.id .. '--' .. agent.id
@@ -182,14 +174,15 @@ local function observe_agent(item, agent)
   local previous = agent_seen[key]
   agent_seen[key] = { sequence = sequence, status = agent.status }
   if previous == nil or (sequence == previous.sequence and agent.status == previous.status) then return end
+  local name = type(agent.name) == 'string' and agent.name or agent.provider
   if agent.status == 'working' and previous.status ~= 'working' then
-    vim.notify(agent.provider .. ' working in ' .. vim.fn.fnamemodify(item.path, ':t'))
+    vim.notify(name .. ' working in ' .. vim.fn.fnamemodify(item.path, ':t'))
   elseif agent.status == 'awaiting_permission' and previous.status ~= agent.status then
-    vim.notify(agent.provider .. ' needs permission in ' .. vim.fn.fnamemodify(item.path, ':t'), vim.log.levels.WARN)
+    vim.notify(name .. ' needs permission in ' .. vim.fn.fnamemodify(item.path, ':t'), vim.log.levels.WARN)
   elseif agent.status == 'turn_finished' and previous.status ~= agent.status then
-    vim.notify(agent.provider .. ' turn finished in ' .. vim.fn.fnamemodify(item.path, ':t'))
+    vim.notify(name .. ' turn finished in ' .. vim.fn.fnamemodify(item.path, ':t'))
   elseif (agent.status == 'error' or agent.status == 'disconnected') and previous.status ~= agent.status then
-    vim.notify(agent.provider .. ' disconnected in ' .. vim.fn.fnamemodify(item.path, ':t'), vim.log.levels.ERROR)
+    vim.notify(name .. ' disconnected in ' .. vim.fn.fnamemodify(item.path, ':t'), vim.log.levels.ERROR)
   end
 end
 
@@ -241,6 +234,7 @@ refresh = function()
     [5] = 'WorkspacePocHint',
     [6] = 'WorkspacePocMuted',
   }
+  local agent_markers = {}
   local found = sessions()
   local groups = {}
   local total_agents, working_agents, attention_agents = 0, 0, 0
@@ -288,18 +282,12 @@ refresh = function()
           styles[editor_line] = editor_alive and 'WorkspacePocMuted' or 'WorkspacePocError'
         end
         for _, agent in ipairs(item.agent_states) do
-          local display = agent_display[agent.status] or agent_display.unknown
           local agent_line = #lines + 1
           rows[agent_line] = { kind = 'agent', item = item, agent_id = agent.id }
-          if type(agent.name) == 'string' then
-            local prefix = '     ' .. display[1] .. ' '
-            local suffix = ' · ' .. agent.provider
-            lines[agent_line] = prefix .. fit(agent.name, 28 - vim.fn.strdisplaywidth(prefix .. suffix)) .. suffix
-          else
-            lines[agent_line] = fit(string.format('     %s %s #%s %s', display[1], agent.provider,
-              agent.id:sub(-4), display[2]), 28)
-          end
-          styles[agent_line] = status_highlight(agent.status)
+          local label = type(agent.name) == 'string' and agent.name
+            or string.format('%s #%s', agent.provider, agent.id:sub(-4))
+          lines[agent_line] = '     ' .. agent_symbol .. ' ' .. fit(label, 21)
+          agent_markers[agent_line] = status_highlight(agent.status)
           local children_by_parent = {}
           local child_ids = {}
           for _, child in ipairs(agent.children) do child_ids[child.id] = true end
@@ -316,12 +304,11 @@ refresh = function()
               if not visited[child.id] then
                 visited[child.id] = true
                 local branch = index == #siblings and '└' or '├'
-                local child_display = agent_display[child.status] or agent_display.unknown
                 local child_line = #lines + 1
                 rows[child_line] = { kind = 'subagent', item = item, agent_id = agent.id }
-                lines[child_line] = fit(string.format('       %s%s %s #%s %s', prefix, branch,
-                  child.label, child.id:sub(-4), child_display[1]), 28)
-                styles[child_line] = status_highlight(child.status)
+                lines[child_line] = fit(string.format('       %s%s %s %s #%s', prefix, branch,
+                  agent_symbol, child.label, child.id:sub(-4)), 28)
+                agent_markers[child_line] = status_highlight(child.status)
                 draw_children(child.id, prefix .. (index == #siblings and '  ' or '│ '), depth + 1)
               end
             end
@@ -351,6 +338,11 @@ refresh = function()
   for line, group in pairs(styles) do
     vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, line - 1, 0,
       { end_col = #lines[line], hl_group = group })
+  end
+  for line, group in pairs(agent_markers) do
+    local column = assert(lines[line]:find(agent_symbol, 1, true)) - 1
+    vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, line - 1, column,
+      { end_col = column + #agent_symbol, hl_group = group })
   end
   remember_windows()
 end

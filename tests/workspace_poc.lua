@@ -4,6 +4,24 @@ local first = root .. '/one space'
 local second = root .. '/two'
 local other = root .. '/other project'
 
+local function sidebar_status(buf, needle, group)
+  local namespace = assert(vim.api.nvim_get_namespaces().workspace_poc_sidebar)
+  local marks = vim.api.nvim_buf_get_extmarks(buf, namespace, 0, -1, { details = true })
+  for index, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    if line:find(needle, 1, true) then
+      for _, mark in ipairs(marks) do
+        if mark[2] == index - 1 and mark[4].hl_group == group then
+          local column = assert(line:find('◆', 1, true)) - 1
+          assert(mark[3] == column and mark[4].end_col == column + #'◆',
+            'agent status highlight extends beyond its symbol')
+          return true
+        end
+      end
+    end
+  end
+  return false
+end
+
 local function add(path)
   vim.cmd('WorkspacePocAdd ' .. vim.fn.fnameescape(path))
 end
@@ -229,6 +247,15 @@ if stage == 'create' then
     end
     return false
   end, 25), 'named agent did not appear in workspace')
+  assert(vim.wait(2000, function()
+    for _, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
+      if line:find('review session', 1, true) then
+        assert(vim.trim(line) == '◆ review session', 'named agent row contains extra labels')
+        return true
+      end
+    end
+    return false
+  end, 25), 'named agent row is missing')
   local named_window = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
     'list-windows', '-t', agent_item.name, '-F', '#{window_name}' }, { text = true }):wait()
   assert(named_window.stdout:find('agent-review-session', 1, true), 'tmux agent window did not use its name')
@@ -351,34 +378,32 @@ if stage == 'create' then
     end
     return false
   end
-  local function agent_row_status(provider, status)
-    local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(sidebar), 0, -1, false)
-    for _, line in ipairs(lines) do
-      if line:find(provider .. ' #', 1, true) and line:find(status, 1, true) then return true end
-    end
-    return false
-  end
+  local fake_label = '◆ fake #' .. first_agent:sub(-4)
   emit('UserPromptSubmit')
-  assert(vim.wait(2000, function() return agent_row_status('fake', 'working') end, 50), 'parent missed working event')
+  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, fake_label, 'WorkspacePocWorking') end, 50),
+    'parent missed working event')
   emit('PermissionRequest')
-  assert(vim.wait(2000, function() return agent_row_status('fake', 'permission') end, 50), 'parent missed permission event')
+  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, fake_label, 'WorkspacePocAttention') end, 50),
+    'parent missed permission event')
   manager.toggle_sidebar()
   assert(vim.wait(1000, function() return sidebar_contains('›!') end, 50), 'rail missed attention event')
   manager.toggle_sidebar()
   emit('PostToolUse')
-  assert(vim.wait(2000, function() return agent_row_status('fake', 'working') end, 50), 'parent missed resumed work')
+  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, fake_label, 'WorkspacePocWorking') end, 50),
+    'parent missed resumed work')
   emit('SubagentStart', { agent_id = 'sub-abc123', agent_type = 'Explore' })
-  assert(vim.wait(2000, function() return sidebar_contains('Explore #c123 ◉') end, 50),
+  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, '◆ Explore #c123', 'WorkspacePocWorking') end, 50),
     'parent missed spawned subagent')
   emit('SubagentStart', { agent_id = 'sub-nested', agent_type = 'Review', parent_agent_id = 'sub-abc123' })
-  assert(vim.wait(2000, function() return sidebar_contains('Review #sted ◉') end, 50),
+  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, '◆ Review #sted', 'WorkspacePocWorking') end, 50),
     'parent missed nested subagent')
   emit('SubagentStop', { agent_id = 'sub-nested', agent_type = 'Review', parent_agent_id = 'sub-abc123' })
   emit('SubagentStop', { agent_id = 'sub-abc123', agent_type = 'Explore' })
-  assert(vim.wait(2000, function() return sidebar_contains('Explore #c123 ✓') end, 50),
+  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, '◆ Explore #c123', 'WorkspacePocFinished') end, 50),
     'parent missed finished subagent')
   emit('Stop')
-  assert(vim.wait(2000, function() return agent_row_status('fake', 'turn done') end, 50), 'parent missed done event')
+  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, fake_label, 'WorkspacePocFinished') end, 50),
+    'parent missed done event')
   for _, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
     assert(vim.fn.strdisplaywidth(line) <= 28, 'sidebar row exceeds its width: ' .. line)
   end
@@ -398,7 +423,7 @@ if stage == 'create' then
     } })
   ]])
   assert(child_job > 0, 'child agent runner failed to start')
-  assert(vim.wait(2000, function() return agent_row_status('codex', 'starting') end, 50),
+  assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, '◆ codex #odex', 'WorkspacePocStarting') end, 50),
     'parent missed agent running inside child')
   child(first, [[
     vim.opt.rtp:prepend(assert(vim.env.WORKSPACE_POC_TEST_CONFIG))
@@ -458,11 +483,13 @@ else
     end
   end
   assert(sidebar, 'reopened parent lost sidebar')
-  local lines = vim.api.nvim_buf_get_lines(sidebar, 0, -1, false)
-  assert(table.concat(lines, '\n'):find('turn done', 1, true), 'reopened parent lost agent status')
-  assert(table.concat(lines, '\n'):find('Explore #c123 ✓', 1, true), 'reopened parent lost subagent')
-  assert(table.concat(lines, '\n'):find('Review #sted ✓', 1, true), 'reopened parent lost nested subagent')
-  assert(table.concat(lines, '\n'):find('codex #odex starting', 1, true), 'reopened parent lost child agent status')
+  assert(sidebar_status(sidebar, '◆ fake #', 'WorkspacePocFinished'), 'reopened parent lost agent status')
+  assert(sidebar_status(sidebar, '◆ Explore #c123', 'WorkspacePocFinished'),
+    'reopened parent lost subagent')
+  assert(sidebar_status(sidebar, '◆ Review #sted', 'WorkspacePocFinished'),
+    'reopened parent lost nested subagent')
+  assert(sidebar_status(sidebar, '◆ codex #odex', 'WorkspacePocStarting'),
+    'reopened parent lost child agent status')
   local one = inspect(first)
   local two = inspect(second)
   local three = inspect(root .. '/three')
