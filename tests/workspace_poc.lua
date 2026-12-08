@@ -2,6 +2,7 @@ local root = assert(vim.env.WORKSPACE_POC_TEST_ROOT)
 local stage = assert(vim.env.WORKSPACE_POC_TEST_STAGE)
 local first = root .. '/one space'
 local second = root .. '/two'
+local other = root .. '/other project'
 
 local function add(path)
   vim.cmd('WorkspacePocAdd ' .. vim.fn.fnameescape(path))
@@ -62,6 +63,7 @@ if stage == 'create' then
   manager.focus_viewport()
   assert(vim.api.nvim_get_current_win() == viewport_win, 'viewport focus failed')
   add(second)
+  add(other)
   local sidebar_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(sidebar), 0, -1, false)
   local project_count = 0
   local main_count = 0
@@ -71,8 +73,9 @@ if stage == 'create' then
     if line:find('main', 1, true) then main_count = main_count + 1 end
     if line:find('feature-two', 1, true) then feature_count = feature_count + 1 end
   end
-  assert(project_count == 1 and main_count == 1 and feature_count == 1,
+  assert(project_count == 1 and main_count == 2 and feature_count == 1,
     'Git worktrees are not grouped under one project')
+  assert(vim.tbl_contains(sidebar_lines, ' ▾ other project'), 'independent Git project is missing')
   local third = root .. '/three'
   local fourth = root .. '/four'
   local created = manager.create_worktree(first, 'feature-three', third, { new_branch = true })
@@ -97,6 +100,7 @@ if stage == 'create' then
   local two = inspect(second)
   assert(two.pid ~= one, 'children share a process')
   assert(two.cwd == assert(vim.uv.fs_realpath(second)), 'second cwd mismatch')
+  assert(inspect(other).pid ~= one, 'independent project shares a child')
   add(first)
   local again = inspect(first)
   assert(again.pid == one, 'switch restarted first child')
@@ -126,7 +130,7 @@ if stage == 'create' then
   assert(vim.wait(2000, function() return pane_width() ~= before end, 50), 'tmux did not resize with viewport')
   manager.register_agent_provider('fake', {
     command = function(context)
-      return { context.python, '-c', 'import time; time.sleep(8)' }
+      return { context.python, '-c', 'import time; time.sleep(30)' }
     end,
   })
   local agent_item = { id = id, name = 'ws-' .. id, path = assert(vim.uv.fs_realpath(first)) }
@@ -136,11 +140,65 @@ if stage == 'create' then
   assert(first_agent ~= second_agent, 'agent sessions share an ID')
   assert(vim.wait(2000, function() return #agent_manager.list(agent_item) == 2 end, 25),
     'multiple agents of one provider were not listed')
+  local other_id = vim.fn.sha256(assert(vim.uv.fs_realpath(other))):sub(1, 12)
+  local function active_window(workspace_id)
+    local result = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+      'display-message', '-p', '-t', 'ws-' .. workspace_id, '#{window_name}' }, { text = true }):wait()
+    assert(result.code == 0, result.stderr)
+    return vim.trim(result.stdout)
+  end
+  local function attached_session()
+    local result = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+      'list-clients', '-F', '#{client_session}' }, { text = true }):wait()
+    assert(result.code == 0, result.stderr)
+    return vim.trim(result.stdout)
+  end
+  local sidebar_buf = vim.api.nvim_win_get_buf(sidebar)
+  local function click_sidebar(needle, after)
+    local line
+    local passed = after == nil
+    for index, value in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
+      if passed and value:find(needle, 1, true) then line = index; break end
+      if after and value:find(after, 1, true) then passed = true end
+    end
+    assert(line, 'missing sidebar row: ' .. needle)
+    local callback
+    for _, mapping in ipairs(vim.api.nvim_get_keymap('n')) do
+      if mapping.lhs == '<LeftMouse>' then callback = mapping.callback; break end
+    end
+    assert(callback, 'mouse handler is missing')
+    local original = vim.fn.getmousepos
+    vim.fn.getmousepos = function() return { winid = sidebar, line = line } end
+    local result = callback()
+    vim.fn.getmousepos = original
+    assert(result == '', 'sidebar click was forwarded to the child')
+    assert(vim.wait(2000, function()
+      return vim.api.nvim_win_get_cursor(sidebar)[1] == line
+    end, 25), 'sidebar click did not select row: ' .. needle)
+    vim.wait(50)
+  end
+  click_sidebar(' a add')
+  assert(vim.api.nvim_get_current_win() == sidebar, 'sidebar click did not focus parent')
+  click_sidebar('main', 'other project')
+  assert(vim.api.nvim_get_current_win() == viewport, 'workspace click did not focus child')
+  assert(active_window(other_id) == 'editor', 'workspace click did not select its editor')
+  assert(attached_session() == 'ws-' .. other_id,
+    'workspace click did not attach the correct project')
+  click_sidebar('fake #' .. first_agent:sub(-4))
+  assert(active_window(id) == 'agent-' .. first_agent, 'agent click did not select its window')
+  assert(attached_session() == 'ws-' .. id,
+    'agent click did not attach its workspace')
+  click_sidebar('Editor', 'main')
+  assert(active_window(id) == 'editor', 'editor row did not select the child editor')
+  click_sidebar('fake #' .. first_agent:sub(-4))
+  click_sidebar('main')
+  assert(active_window(id) == 'editor', 'workspace row did not return to editor')
+  click_sidebar(' a add')
+  assert(vim.api.nvim_get_current_win() == sidebar, 'empty sidebar click did not focus parent')
   local available = agent_manager.available()
   assert(vim.tbl_contains(available, 'codex') and vim.tbl_contains(available, 'claude') and
     vim.tbl_contains(available, 'opencode'), 'provider picker is incomplete')
   vim.cmd.WorkspacePocRefresh()
-  local sidebar_buf = vim.api.nvim_win_get_buf(sidebar)
   local selected = false
   for line, value in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
     if value:find('fake #', 1, true) then
@@ -269,6 +327,7 @@ else
   local two = inspect(second)
   local three = inspect(root .. '/three')
   local four = inspect(root .. '/four')
+  assert(inspect(other).pid ~= one.pid, 'independent project stopped with parent')
   assert(one.modified and one.line == 'unsaved work survives', 'child stopped with parent')
   assert(one.pid ~= two.pid and one.pid ~= three.pid and one.pid ~= four.pid,
     'children share a process after reattach')

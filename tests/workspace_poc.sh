@@ -7,12 +7,14 @@ test_root=$(mktemp -d /tmp/workspace-poc.XXXXXX)
 socket_name="workspace-poc-test-$$"
 trap 'tmux -L "$socket_name" kill-server >/dev/null 2>&1 || :; rm -rf "$test_root"' EXIT HUP INT TERM
 
-mkdir -p "$test_root/one space" "$test_root/sockets" "$test_root/config" "$test_root/data" "$test_root/state" "$test_root/cache"
+mkdir -p "$test_root/one space" "$test_root/other project" "$test_root/sockets" "$test_root/config" "$test_root/data" "$test_root/state" "$test_root/cache"
 printf 'vim.g.workspace_poc_test_config = true\n' > "$test_root/child-init.lua"
 chmod 700 "$test_root/sockets"
 git init -q -b main "$test_root/one space"
 git -C "$test_root/one space" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m seed
 git -C "$test_root/one space" worktree add -q -b feature-two "$test_root/two"
+git init -q -b main "$test_root/other project"
+git -C "$test_root/other project" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m seed
 export XDG_CONFIG_HOME="$test_root/config"
 export XDG_DATA_HOME="$test_root/data"
 export XDG_STATE_HOME="$test_root/state"
@@ -37,5 +39,5 @@ for stage in create reopen; do
 done
 
 session_count=$(tmux -L "$socket_name" list-sessions -F '#{session_name}' | wc -l | tr -d ' ')
-test "$session_count" -eq 4
-printf 'four child sessions survived both parent exits: ok\n'
+test "$session_count" -eq 5
+printf 'five child sessions survived both parent exits: ok\n'

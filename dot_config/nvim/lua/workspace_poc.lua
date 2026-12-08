@@ -170,9 +170,13 @@ local function refresh()
       for _, item in ipairs(group.workspaces) do
         local workspace_line = #lines + 1
         rows[workspace_line] = { kind = 'workspace', item = item, git = group.git, name = group.name }
-        local marker = item.id == active_id and '●' or socket_alive(item.socket) and '○' or '×'
+        local editor_alive = socket_alive(item.socket)
+        local marker = item.id == active_id and '●' or editor_alive and '○' or '×'
         lines[workspace_line] = string.format('   %s %s', marker, item.label)
         if item.id == active_id then active_lines[#active_lines + 1] = workspace_line end
+        local editor_line = #lines + 1
+        rows[editor_line] = { kind = 'editor', item = item, git = group.git, name = group.name }
+        lines[editor_line] = string.format('     %s Editor', editor_alive and '○' or '×')
         for _, agent in ipairs(item.agent_states) do
           local display = agent_display[agent.status] or agent_display.unknown
           local agent_line = #lines + 1
@@ -252,6 +256,7 @@ end
 local function detach_viewport()
   if viewport_job then
     pcall(vim.fn.jobstop, viewport_job)
+    vim.fn.jobwait({ viewport_job }, 1000)
     viewport_job = nil
   end
   if viewport_buf and vim.api.nvim_buf_is_valid(viewport_buf) then
@@ -263,9 +268,20 @@ local function detach_viewport()
   viewport_buf = nil
 end
 
-local function switch(item)
+local function switch(item, target)
   if not item then return end
   if not viewport_win or not vim.api.nvim_win_is_valid(viewport_win) then return end
+  if target == 'editor' then
+    agents.editor(item)
+  elseif target then
+    agents.attach(item, target)
+  end
+  if active_id == item.id and viewport_buf and vim.api.nvim_buf_is_valid(viewport_buf)
+    and viewport_job and vim.fn.jobwait({ viewport_job }, 0)[1] == -1 then
+    focus_viewport()
+    refresh()
+    return
+  end
   detach_viewport()
   active_id = item.id
   vim.api.nvim_set_current_win(viewport_win)
@@ -273,16 +289,24 @@ local function switch(item)
   vim.api.nvim_win_set_buf(viewport_win, viewport_buf)
   local attached_buf = viewport_buf
   -- The parent may itself run inside tmux. Clear its client marker for this attachment.
-  viewport_job = vim.fn.termopen({ 'env', '-u', 'TMUX', 'tmux', '-L', socket_name, 'attach-session', '-t', item.name }, {
-    on_exit = function()
-      vim.schedule(function()
-        if active_id == item.id and viewport_buf == attached_buf then
-          active_id = nil
-          refresh()
-        end
-      end)
-    end,
-  })
+  local ok, job = pcall(vim.fn.termopen,
+    { 'env', '-u', 'TMUX', 'tmux', '-L', socket_name, 'attach-session', '-t', item.name }, {
+      on_exit = function()
+        vim.schedule(function()
+          if active_id == item.id and viewport_buf == attached_buf then
+            active_id = nil
+            refresh()
+          end
+        end)
+      end,
+    })
+  if not ok or job <= 0 then
+    active_id = nil
+    detach_viewport()
+    refresh()
+    error(ok and 'failed to attach workspace terminal' or job)
+  end
+  viewport_job = job
   vim.keymap.set('t', '<C-g><C-g>', function()
     vim.cmd.stopinsert()
     if sidebar_win and vim.api.nvim_win_is_valid(sidebar_win) then vim.api.nvim_set_current_win(sidebar_win) end
@@ -299,11 +323,10 @@ local function activate_row(line)
   elseif row.kind == 'project' then
     collapsed[row.key] = not collapsed[row.key]
     refresh()
-  elseif row.kind == 'agent' or row.kind == 'subagent' then
-    local ok, err = pcall(agents.attach, row.item, row.agent_id)
-    if ok then focus_viewport() else vim.notify(err, vim.log.levels.ERROR) end
   else
-    switch(row.item)
+    local target = (row.kind == 'agent' or row.kind == 'subagent') and row.agent_id or 'editor'
+    local ok, err = pcall(switch, row.item, target)
+    if not ok then vim.notify(err, vim.log.levels.ERROR) end
   end
 end
 
@@ -317,10 +340,11 @@ local function open_agent(name)
   if not item then return vim.notify('Select a workspace or project', vim.log.levels.WARN) end
   local function start(provider)
     if not provider then return end
-    local ok, err = pcall(agents.start, item, provider)
+    local ok, err = pcall(function()
+      local agent_id = agents.start(item, provider)
+      switch(item, agent_id)
+    end)
     if not ok then return vim.notify(err, vim.log.levels.ERROR) end
-    focus_viewport()
-    refresh()
   end
   if name then return start(name) end
   local available = agents.available()
@@ -336,7 +360,7 @@ local function add(path)
   local existing = tmux { 'has-session', '-t', name }
   if existing.code == 0 then
     for _, item in ipairs(sessions()) do
-      if item.id == id then switch(item); return end
+      if item.id == id then switch(item, 'editor'); return end
     end
     error('existing tmux session lacks matching workspace metadata: ' .. name)
   end
@@ -357,7 +381,7 @@ local function add(path)
   assert(result.code == 0, result.stderr)
   refresh()
   for _, item in ipairs(sessions()) do
-    if item.id == id then switch(item); return end
+    if item.id == id then switch(item, 'editor'); return end
   end
 end
 
@@ -475,13 +499,15 @@ function M.setup()
     { buffer = sidebar_buf, desc = 'Open project or attach workspace' })
   vim.keymap.set({ 'n', 't' }, '<LeftMouse>', function()
     local mouse = vim.fn.getmousepos()
-    if mouse.winid == sidebar_win and rows[mouse.line] then
+    if mouse.winid == sidebar_win then
       vim.schedule(function()
         if not vim.api.nvim_win_is_valid(sidebar_win) then return end
         vim.cmd.stopinsert()
         vim.api.nvim_set_current_win(sidebar_win)
-        vim.api.nvim_win_set_cursor(sidebar_win, { mouse.line, 0 })
-        activate_row(mouse.line)
+        if mouse.line > 0 and mouse.line <= vim.api.nvim_buf_line_count(sidebar_buf) then
+          vim.api.nvim_win_set_cursor(sidebar_win, { mouse.line, 0 })
+          activate_row(mouse.line)
+        end
       end)
       return ''
     end
@@ -504,8 +530,8 @@ function M.setup()
   vim.keymap.set('n', 'e', function()
     local item = selected_workspace()
     if not item then return end
-    local ok, err = pcall(agents.editor, item)
-    if ok then focus_viewport() else vim.notify(err, vim.log.levels.ERROR) end
+    local ok, err = pcall(switch, item, 'editor')
+    if not ok then vim.notify(err, vim.log.levels.ERROR) end
   end, { buffer = sidebar_buf, desc = 'Focus child editor' })
   vim.api.nvim_create_user_command('WorkspacePocAdd', function(opts) add(opts.args) end,
     { nargs = 1, complete = 'dir' })
