@@ -13,6 +13,7 @@ return repo.spec('which_key', {
         { '<leader>a', group = '[A]I', mode = { 'n', 'v' } },
         { '<leader>s', group = '[S]earch', mode = { 'n', 'v' } },
         { '<leader>t', group = '[T]oggle' },
+        { '<leader>ta', group = '[A]gent' },
         { '<leader>g', group = '[G]it', mode = { 'n', 'v' } },
         { 'gr', group = 'LSP Actions', mode = { 'n' } },
       },

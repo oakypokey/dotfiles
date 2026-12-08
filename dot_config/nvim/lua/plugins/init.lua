@@ -1,8 +1,9 @@
 require 'lang'
 
+local config_dir = vim.fs.dirname(vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2))))
+
 local function module_name(path)
-  local config = vim.fn.stdpath 'config'
-  local lua_prefix = vim.fs.joinpath(config, 'lua') .. '/'
+  local lua_prefix = vim.fs.joinpath(config_dir, 'lua') .. '/'
   return path:sub(#lua_prefix + 1):gsub('%.lua$', ''):gsub('/', '.')
 end
 
@@ -18,7 +19,7 @@ local function collect(dir, files)
 end
 
 local files = {}
-collect(vim.fs.joinpath(vim.fn.stdpath 'config', 'lua', 'plugins'), files)
+collect(vim.fs.joinpath(config_dir, 'lua', 'plugins'), files)
 
 table.sort(files)
 

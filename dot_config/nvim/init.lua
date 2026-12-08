@@ -1,3 +1,8 @@
+if vim.env.NVIM_ROLE == 'parent' then
+  require('workspace_poc').setup()
+  return
+end
+
 require 'core.intro'
 require 'core.foundation'
 require 'core.keymaps'

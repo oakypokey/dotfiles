@@ -14,3 +14,7 @@ for file in \
 do
   [[ -r "$file" ]] && source "$file"
 done
+
+nvim-multiplexer() {
+  env -u NVIM NVIM_ROLE=parent nvim "$@"
+}

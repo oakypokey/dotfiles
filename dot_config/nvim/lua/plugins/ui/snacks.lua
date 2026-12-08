@@ -12,7 +12,9 @@ return repo.spec('snacks', {
       } },
       input = {},
       picker = {
-        sources = {},
+        sources = {
+          explorer = vim.env.NVIM_ROLE == 'child' and { layout = { layout = { position = 'right' } } } or {},
+        },
         actions = {
           claudecode_send = function(picker) ---@param picker snacks.Picker
             local claudecode = require 'claudecode'
