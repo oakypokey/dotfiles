@@ -24,8 +24,8 @@ def context():
     )
 
 
-def update(status, *, fresh=False, require_running=False, **fields):
-    if status not in STATUSES:
+def update(status=None, *, fresh=False, require_running=False, subagent=None, **fields):
+    if status is not None and status not in STATUSES:
         raise ValueError("invalid agent status")
     path, run_id, provider = context()
     directory = os.path.dirname(path)
@@ -43,10 +43,22 @@ def update(status, *, fresh=False, require_running=False, **fields):
         if require_running and not previous.get("running"):
             return
         if fresh or previous.get("run_id") != run_id:
-            previous = {"run_id": run_id, "provider": provider, "sequence": 0}
+            previous = {"run_id": run_id, "provider": provider,
+                        "id": os.environ.get("NVIM_WORKSPACE_AGENT_ID", provider), "sequence": 0}
         next_state = dict(previous)
         next_state.update(fields)
-        next_state["status"] = status
+        if status is not None:
+            next_state["status"] = status
+        if subagent:
+            agent_id, agent_type, agent_status, parent_id = subagent
+            children = dict(previous.get("subagents") or {})
+            children[agent_id] = {
+                "type": agent_type,
+                "status": agent_status,
+                "parent_id": parent_id,
+                "updated_at": int(time.time()),
+            }
+            next_state["subagents"] = children
         if all(next_state.get(key) == previous.get(key) for key in next_state if key != "sequence"):
             return
         next_state["sequence"] = previous.get("sequence", 0) + 1
@@ -69,6 +81,25 @@ def hook():
     try:
         payload = json.load(sys.stdin)
         event = payload.get("hook_event_name")
+        agent_id = payload.get("agent_id")
+        if not isinstance(agent_id, str) or not (1 <= len(agent_id) <= 128):
+            agent_id = None
+        if event in ("SubagentStart", "SubagentStop") and agent_id:
+            agent_type = payload.get("agent_type")
+            if not isinstance(agent_type, str) or len(agent_type) > 64:
+                agent_type = "subagent"
+            parent_id = payload.get("parent_agent_id")
+            if not isinstance(parent_id, str) or len(parent_id) > 128:
+                parent_id = None
+            update(require_running=True, subagent=(
+                agent_id, agent_type,
+                "working" if event == "SubagentStart" else "turn_finished",
+                parent_id,
+            ))
+            return
+        if event == "SessionEnd" and agent_id:
+            update(require_running=True, subagent=(agent_id, "subagent", "inactive", None))
+            return
         status = {
             "SessionStart": "idle",
             "UserPromptSubmit": "working",
@@ -86,6 +117,16 @@ def hook():
             except (FileNotFoundError, ValueError):
                 status = "inactive"
             update(status, require_running=True, running=False, event=event)
+        elif status and agent_id:
+            path, _, _ = context()
+            try:
+                with open(path, encoding="utf-8") as handle:
+                    current = json.load(handle).get("subagents", {}).get(agent_id, {})
+            except (FileNotFoundError, ValueError):
+                current = {}
+            agent_type = current.get("type", "subagent")
+            parent_id = current.get("parent_id")
+            update(require_running=True, subagent=(agent_id, agent_type, status, parent_id))
         elif status:
             fields = {"running": True, "event": event}
             for key in ("session_id", "turn_id"):
@@ -93,8 +134,61 @@ def hook():
                 if isinstance(value, str) and len(value) <= 128:
                     fields[key] = value
             update(status, require_running=True, **fields)
-    except (KeyError, OSError, ValueError):
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
         # Status reporting must never block or change an agent turn.
+        pass
+
+
+def opencode_event():
+    try:
+        payload = json.load(sys.stdin)
+        event = payload.get("type")
+        properties = payload.get("properties") or {}
+        if not isinstance(properties, dict):
+            return
+        path, _, _ = context()
+        try:
+            with open(path, encoding="utf-8") as handle:
+                previous = json.load(handle)
+        except (FileNotFoundError, ValueError):
+            previous = {}
+        children = previous.get("subagents") or {}
+        if event == "session.created":
+            info = properties.get("info") or {}
+            session_id = info.get("id")
+            parent_id = info.get("parentID")
+            if not isinstance(session_id, str) or len(session_id) > 128:
+                return
+            if isinstance(parent_id, str) and 0 < len(parent_id) <= 128:
+                agent_type = info.get("agent")
+                if not isinstance(agent_type, str) or len(agent_type) > 64:
+                    agent_type = "subagent"
+                update(require_running=True, subagent=(session_id, agent_type, "starting", parent_id))
+            else:
+                update("idle", require_running=True, session_id=session_id, event=event)
+            return
+        session_id = properties.get("sessionID")
+        if not isinstance(session_id, str) or len(session_id) > 128:
+            return
+        status = {
+            "session.idle": "turn_finished",
+            "session.error": "error",
+            "session.deleted": "inactive",
+            "permission.asked": "awaiting_permission",
+        }.get(event)
+        if event == "session.status":
+            state = properties.get("status") or {}
+            status = "turn_finished" if state.get("type") == "idle" else "working"
+        if not status:
+            return
+        if session_id in children:
+            child = children[session_id]
+            update(require_running=True, subagent=(
+                session_id, child.get("type", "subagent"), status, child.get("parent_id"),
+            ))
+        elif previous.get("session_id") in (None, session_id):
+            update(status, require_running=True, session_id=session_id, event=event)
+    except (KeyError, OSError, ValueError, TypeError):
         pass
 
 
@@ -123,6 +217,8 @@ def main():
     mode = sys.argv[1] if len(sys.argv) > 1 else ""
     if mode == "hook":
         hook()
+    elif mode == "opencode-event":
+        opencode_event()
     elif mode == "emit" and len(sys.argv) == 3:
         update(sys.argv[2], require_running=True, running=True, event="provider")
     elif mode == "run":

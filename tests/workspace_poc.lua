@@ -131,16 +131,46 @@ if stage == 'create' then
   })
   local agent_item = { id = id, name = 'ws-' .. id, path = assert(vim.uv.fs_realpath(first)) }
   local agent_manager = require('workspace_poc.agents')
-  agent_manager.start(agent_item, 'fake')
-  local state_path = root .. '/sockets/agents/' .. id .. '--fake.json'
+  local first_agent = agent_manager.start(agent_item, 'fake')
+  local second_agent = agent_manager.start(agent_item, 'fake')
+  assert(first_agent ~= second_agent, 'agent sessions share an ID')
+  assert(vim.wait(2000, function() return #agent_manager.list(agent_item) == 2 end, 25),
+    'multiple agents of one provider were not listed')
+  local available = agent_manager.available()
+  assert(vim.tbl_contains(available, 'codex') and vim.tbl_contains(available, 'claude') and
+    vim.tbl_contains(available, 'opencode'), 'provider picker is incomplete')
+  vim.cmd.WorkspacePocRefresh()
+  local sidebar_buf = vim.api.nvim_win_get_buf(sidebar)
+  local selected = false
+  for line, value in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
+    if value:find('fake #', 1, true) then
+      vim.api.nvim_win_set_cursor(sidebar, { line, 0 })
+      selected = true
+      break
+    end
+  end
+  assert(selected, 'agent row is missing from sidebar')
+  local old_select = vim.ui.select
+  local picker_seen = false
+  vim.ui.select = function(choices, opts)
+    picker_seen = opts.prompt == 'Agent provider:' and vim.tbl_contains(choices, 'claude') and
+      vim.tbl_contains(choices, 'codex') and vim.tbl_contains(choices, 'opencode')
+  end
+  for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(sidebar_buf, 'n')) do
+    if mapping.lhs == 'A' then mapping.callback(); break end
+  end
+  vim.ui.select = old_select
+  assert(picker_seen, 'A did not open the provider picker')
+  local state_path = root .. '/sockets/agents/' .. id .. '--' .. first_agent .. '.json'
   assert(vim.wait(2000, function() return vim.uv.fs_stat(state_path) ~= nil end, 25), 'agent state was not written')
   local state = vim.json.decode(table.concat(vim.fn.readfile(state_path), '\n'))
   assert(state.status == 'starting', 'agent did not report startup')
   local script = vim.env.WORKSPACE_POC_TEST_SCRIPT
-  local function emit(event)
+  local function emit(event, extra)
     local result = vim.system({ vim.fn.exepath('python3'), script, 'hook' }, {
       text = true,
-      stdin = vim.json.encode({ hook_event_name = event, session_id = 'fake-session' }),
+      stdin = vim.json.encode(vim.tbl_extend('force',
+        { hook_event_name = event, session_id = 'fake-session' }, extra or {})),
       env = {
         NVIM_WORKSPACE_AGENT_STATE = state_path,
         NVIM_WORKSPACE_AGENT_RUN_ID = state.run_id,
@@ -156,17 +186,34 @@ if stage == 'create' then
     end
     return false
   end
+  local function agent_row_status(provider, status)
+    local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(sidebar), 0, -1, false)
+    for _, line in ipairs(lines) do
+      if line:find(provider .. ' #', 1, true) and line:find(status, 1, true) then return true end
+    end
+    return false
+  end
   emit('UserPromptSubmit')
-  assert(vim.wait(2000, function() return sidebar_contains('fake working') end, 50), 'parent missed working event')
+  assert(vim.wait(2000, function() return agent_row_status('fake', 'working') end, 50), 'parent missed working event')
   emit('PermissionRequest')
-  assert(vim.wait(2000, function() return sidebar_contains('fake permission') end, 50), 'parent missed permission event')
+  assert(vim.wait(2000, function() return agent_row_status('fake', 'permission') end, 50), 'parent missed permission event')
   manager.toggle_sidebar()
   assert(vim.wait(1000, function() return sidebar_contains('›!') end, 50), 'rail missed attention event')
   manager.toggle_sidebar()
   emit('PostToolUse')
-  assert(vim.wait(2000, function() return sidebar_contains('fake working') end, 50), 'parent missed resumed work')
+  assert(vim.wait(2000, function() return agent_row_status('fake', 'working') end, 50), 'parent missed resumed work')
+  emit('SubagentStart', { agent_id = 'sub-abc123', agent_type = 'Explore' })
+  assert(vim.wait(2000, function() return sidebar_contains('Explore #c123 ◉') end, 50),
+    'parent missed spawned subagent')
+  emit('SubagentStart', { agent_id = 'sub-nested', agent_type = 'Review', parent_agent_id = 'sub-abc123' })
+  assert(vim.wait(2000, function() return sidebar_contains('Review #sted ◉') end, 50),
+    'parent missed nested subagent')
+  emit('SubagentStop', { agent_id = 'sub-nested', agent_type = 'Review', parent_agent_id = 'sub-abc123' })
+  emit('SubagentStop', { agent_id = 'sub-abc123', agent_type = 'Explore' })
+  assert(vim.wait(2000, function() return sidebar_contains('Explore #c123 ✓') end, 50),
+    'parent missed finished subagent')
   emit('Stop')
-  assert(vim.wait(2000, function() return sidebar_contains('fake turn done') end, 50), 'parent missed done event')
+  assert(vim.wait(2000, function() return agent_row_status('fake', 'turn done') end, 50), 'parent missed done event')
   agent_manager.editor(agent_item)
   local child_job = child(first, [[
     local python = vim.fn.exepath('python3')
@@ -181,7 +228,7 @@ if stage == 'create' then
     } })
   ]])
   assert(child_job > 0, 'child agent runner failed to start')
-  assert(vim.wait(2000, function() return sidebar_contains('codex starting') end, 50),
+  assert(vim.wait(2000, function() return agent_row_status('codex', 'starting') end, 50),
     'parent missed agent running inside child')
   child(first, [[
     vim.opt.rtp:prepend(assert(vim.env.WORKSPACE_POC_TEST_CONFIG))
@@ -214,8 +261,10 @@ else
   end
   assert(sidebar, 'reopened parent lost sidebar')
   local lines = vim.api.nvim_buf_get_lines(sidebar, 0, -1, false)
-  assert(table.concat(lines, '\n'):find('fake turn done', 1, true), 'reopened parent lost agent status')
-  assert(table.concat(lines, '\n'):find('codex starting', 1, true), 'reopened parent lost child agent status')
+  assert(table.concat(lines, '\n'):find('turn done', 1, true), 'reopened parent lost agent status')
+  assert(table.concat(lines, '\n'):find('Explore #c123 ✓', 1, true), 'reopened parent lost subagent')
+  assert(table.concat(lines, '\n'):find('Review #sted ✓', 1, true), 'reopened parent lost nested subagent')
+  assert(table.concat(lines, '\n'):find('codex #odex starting', 1, true), 'reopened parent lost child agent status')
   local one = inspect(first)
   local two = inspect(second)
   local three = inspect(root .. '/three')

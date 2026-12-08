@@ -8,6 +8,8 @@ local events = {
   'Stop',
   'Interrupt',
   'SessionEnd',
+  'SubagentStart',
+  'SubagentStop',
 }
 
 function M.command(context)

@@ -93,20 +93,27 @@ local agent_display = {
 }
 
 local function observe_agent(item, agent)
-  local key = item.id .. '--' .. agent.provider
+  local key = item.id .. '--' .. agent.id
   local sequence = agent.sequence or 0
   local previous = agent_seen[key]
   agent_seen[key] = { sequence = sequence, status = agent.status }
   if previous == nil or (sequence == previous.sequence and agent.status == previous.status) then return end
   if agent.status == 'working' and previous.status ~= 'working' then
     vim.notify(agent.provider .. ' working in ' .. vim.fn.fnamemodify(item.path, ':t'))
-  elseif agent.status == 'awaiting_permission' then
+  elseif agent.status == 'awaiting_permission' and previous.status ~= agent.status then
     vim.notify(agent.provider .. ' needs permission in ' .. vim.fn.fnamemodify(item.path, ':t'), vim.log.levels.WARN)
-  elseif agent.status == 'turn_finished' then
+  elseif agent.status == 'turn_finished' and previous.status ~= agent.status then
     vim.notify(agent.provider .. ' turn finished in ' .. vim.fn.fnamemodify(item.path, ':t'))
-  elseif agent.status == 'error' or agent.status == 'disconnected' then
+  elseif (agent.status == 'error' or agent.status == 'disconnected') and previous.status ~= agent.status then
     vim.notify(agent.provider .. ' disconnected in ' .. vim.fn.fnamemodify(item.path, ':t'), vim.log.levels.ERROR)
   end
+end
+
+local function agent_priority(agent)
+  local priority = { awaiting_permission = 3, error = 3, disconnected = 3, working = 2, turn_finished = 1 }
+  local best = priority[agent.status] or 0
+  for _, child in ipairs(agent.children or {}) do best = math.max(best, priority[child.status] or 0) end
+  return best
 end
 
 local function refresh()
@@ -117,9 +124,10 @@ local function refresh()
     for _, item in ipairs(sessions()) do
       for _, agent in ipairs(agents.list(item)) do
         observe_agent(item, agent)
-        if agent.status == 'awaiting_permission' or agent.status == 'error' then
+        local priority = agent_priority(agent)
+        if priority == 3 then
           marker = ' ›!'
-        elseif agent.status == 'turn_finished' and marker == ' ›' then
+        elseif priority == 1 and marker == ' ›' then
           marker = ' ›✓'
         end
       end
@@ -143,13 +151,7 @@ local function refresh()
     item.agent_states = agents.list(item)
     for _, agent in ipairs(item.agent_states) do
       observe_agent(item, agent)
-      if agent.status == 'awaiting_permission' or agent.status == 'error' then
-        groups[key].attention = '!'
-      elseif agent.status == 'working' and not groups[key].attention then
-        groups[key].attention = '◉'
-      elseif agent.status == 'turn_finished' and not groups[key].attention then
-        groups[key].attention = '✓'
-      end
+      groups[key].priority = math.max(groups[key].priority or 0, agent_priority(agent))
     end
     table.insert(groups[key].workspaces, item)
   end
@@ -157,6 +159,7 @@ local function refresh()
   for _, group in pairs(groups) do table.insert(ordered, group) end
   table.sort(ordered, function(a, b) return a.name:lower() < b.name:lower() end)
   for _, group in ipairs(ordered) do
+    group.attention = ({ [1] = '✓', [2] = '◉', [3] = '!' })[group.priority]
     local line = #lines + 1
     rows[line] = { kind = 'project', key = group.key, source = group.source, git = group.git, name = group.name }
     lines[line] = string.format(' %s %s%s', collapsed[group.key] and '▸' or '▾', group.name,
@@ -173,11 +176,41 @@ local function refresh()
         for _, agent in ipairs(item.agent_states) do
           local display = agent_display[agent.status] or agent_display.unknown
           local agent_line = #lines + 1
-          rows[agent_line] = { kind = 'agent', item = item, provider = agent.provider }
-          lines[agent_line] = string.format('     %s %s %s', display[1], agent.provider, display[2])
+          rows[agent_line] = { kind = 'agent', item = item, agent_id = agent.id }
+          lines[agent_line] = string.format('     %s %s #%s %s', display[1], agent.provider,
+            agent.id:sub(-4), display[2])
           if agent.status == 'awaiting_permission' or agent.status == 'error' then
             attention_lines[#attention_lines + 1] = agent_line
           end
+          local children_by_parent = {}
+          local child_ids = {}
+          for _, child in ipairs(agent.children) do child_ids[child.id] = true end
+          for _, child in ipairs(agent.children) do
+            local parent_id = child.parent_id and child_ids[child.parent_id] and child.parent_id or ''
+            children_by_parent[parent_id] = children_by_parent[parent_id] or {}
+            table.insert(children_by_parent[parent_id], child)
+          end
+          local visited = {}
+          local function draw_children(parent_id, prefix, depth)
+            if depth > 8 then return end
+            local siblings = children_by_parent[parent_id] or {}
+            for index, child in ipairs(siblings) do
+              if not visited[child.id] then
+                visited[child.id] = true
+                local branch = index == #siblings and '└' or '├'
+                local child_display = agent_display[child.status] or agent_display.unknown
+                local child_line = #lines + 1
+                rows[child_line] = { kind = 'subagent', item = item, agent_id = agent.id }
+                lines[child_line] = string.format('       %s%s %s #%s %s', prefix, branch,
+                  child.label, child.id:sub(-4), child_display[1])
+                if child.status == 'awaiting_permission' or child.status == 'error' then
+                  attention_lines[#attention_lines + 1] = child_line
+                end
+                draw_children(child.id, prefix .. (index == #siblings and '  ' or '│ '), depth + 1)
+              end
+            end
+          end
+          draw_children('', '', 1)
         end
       end
     end
@@ -266,8 +299,8 @@ local function activate_row(line)
   elseif row.kind == 'project' then
     collapsed[row.key] = not collapsed[row.key]
     refresh()
-  elseif row.kind == 'agent' then
-    local ok, err = pcall(agents.attach, row.item, row.provider)
+  elseif row.kind == 'agent' or row.kind == 'subagent' then
+    local ok, err = pcall(agents.attach, row.item, row.agent_id)
     if ok then focus_viewport() else vim.notify(err, vim.log.levels.ERROR) end
   else
     switch(row.item)
@@ -291,7 +324,6 @@ local function open_agent(name)
   end
   if name then return start(name) end
   local available = agents.available()
-  if #available == 1 then return start(available[1]) end
   vim.ui.select(available, { prompt = 'Agent provider:' }, start)
 end
 
