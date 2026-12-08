@@ -4,6 +4,7 @@ local M = {}
 
 local uv = vim.uv
 local agents = require('workspace_poc.agents')
+local config_dir = vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)))
 local socket_name = vim.env.NVIM_WORKSPACE_TMUX_SOCKET or 'nvim-workspaces-poc'
 local socket_dir = vim.env.NVIM_WORKSPACE_SOCKET_DIR or ('/tmp/nvim-workspaces-' .. uv.getuid())
 local active_id
@@ -308,8 +309,15 @@ local function add(path)
     error('existing tmux session lacks matching workspace metadata: ' .. name)
   end
   if uv.fs_stat(socket) and not socket_alive(socket) then assert(uv.fs_unlink(socket), 'cannot remove stale RPC socket') end
+  local child_init = vim.fn.fnamemodify(vim.env.NVIM_WORKSPACE_CHILD_INIT or
+    vim.fs.joinpath(config_dir, 'init.lua'), ':p')
+  assert(uv.fs_stat(child_init), 'child init.lua does not exist: ' .. child_init)
+  local child_config_dir = vim.fs.dirname(child_init)
+  local bootstrap = 'lua vim.opt.rtp:prepend(' .. vim.json.encode(child_config_dir) .. ')'
   local child_command = table.concat({
-    'env -u NVIM', 'NVIM_ROLE=child', vim.fn.shellescape(vim.v.progpath), '--listen', vim.fn.shellescape(socket),
+    'env -u NVIM', 'NVIM_ROLE=child', vim.fn.shellescape(vim.v.progpath),
+    '--cmd', vim.fn.shellescape(bootstrap), '-u', vim.fn.shellescape(child_init),
+    '--listen', vim.fn.shellescape(socket),
   }, ' ')
   local result = tmux { 'new-session', '-d', '-s', name, '-c', real, '-n', 'editor', child_command }
   assert(result.code == 0, result.stderr)

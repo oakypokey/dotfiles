@@ -21,11 +21,14 @@ Relevant documentation: [Neovim RPC and `--listen`](https://neovim.io/doc/user/s
 
 ## Run it
 
-After applying this branch with chezmoi:
+From this branch checkout, apply its Neovim files and start the parent:
 
 ```sh
+chezmoi --source "$PWD" apply --parent-dirs ~/.config/nvim
 NVIM_ROLE=parent nvim
 ```
+
+The default chezmoi source is a separate `main` checkout under `~/.local/share/chezmoi`. While testing this branch, include `--source "$PWD"` when applying updates; a plain `chezmoi apply` can restore the older main configuration. Existing child processes keep their loaded mappings until reloaded or restarted. Restarting the parent leaves the child tmux sessions running.
 
 The parent keeps a 28-column sidebar on the left and the child viewport on the right. Press `<C-g><C-b>` from either pane to fold the sidebar into a three-column rail or expand it again. The `›` button in the rail reopens the sidebar when clicked. Clicking the child viewport focuses it and enters terminal input mode. Git worktrees appear under their shared repository; ordinary directories appear under their parent directory. In the sidebar, press `a` and enter an existing directory, or run `:WorkspacePocAdd /path/to/repo`. Move to a Git project or workspace and press `w` to create a worktree. Choose a new branch from that workspace's `HEAD` or an existing local branch, then accept or edit the suggested sibling path. New worktrees start at a commit and do not copy unsaved or uncommitted changes. The target path must not already exist; Git also refuses to check out a branch in two worktrees. A successful creation starts and focuses a new child. Click a workspace or press Enter on it to attach and focus the child. Click a project or press Enter on it to collapse or expand it. Press `r` to refresh, and `<C-g><C-g>` from the viewport to return to the sidebar. In a child, the Snacks file explorer opens on the right. `:WorkspacePocStatus` queries the active child's PID, cwd, file, and modified flag through RPC. The ordinary tmux server is untouched. A managed session can also be opened directly with `tmux -L nvim-workspaces-poc attach -t ws-<id>`.
 
@@ -37,7 +40,7 @@ The agent row shows `◉ working`, `! permission`, `✓ turn done`, or `× error
 
 Other terminal agents can register a provider with `require('workspace_poc').register_agent_provider(name, { command = function(context) return { executable, ... } end })`. `context` has the workspace, Python executable and event script path. The launcher exports `NVIM_WORKSPACE_AGENT_STATE`, `NVIM_WORKSPACE_AGENT_RUN_ID`, and `NVIM_WORKSPACE_AGENT_PROVIDER` to that agent. Providers can send `python3 <context.script> emit working` or `emit turn_finished`, or adapt their own lifecycle hooks to `python3 <context.script> hook` using JSON events. The generic launcher and sidebar need no provider-specific changes. Only Codex is bundled at present.
 
-To run the branch before applying it, start Neovim with this repository's config on the runtime path:
+To run the branch without applying it, start Neovim with this repository's config on the runtime path. New children inherit that same branch config:
 
 ```sh
 NVIM_ROLE=parent nvim --cmd "set rtp^=$PWD/dot_config/nvim" -u "$PWD/dot_config/nvim/init.lua"

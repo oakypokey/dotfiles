@@ -8,6 +8,7 @@ socket_name="workspace-poc-test-$$"
 trap 'tmux -L "$socket_name" kill-server >/dev/null 2>&1 || :; rm -rf "$test_root"' EXIT HUP INT TERM
 
 mkdir -p "$test_root/one space" "$test_root/sockets" "$test_root/config" "$test_root/data" "$test_root/state" "$test_root/cache"
+printf 'vim.g.workspace_poc_test_config = true\n' > "$test_root/child-init.lua"
 chmod 700 "$test_root/sockets"
 git init -q -b main "$test_root/one space"
 git -C "$test_root/one space" -c user.name=Test -c user.email=test@example.invalid commit -q --allow-empty -m seed
@@ -19,11 +20,14 @@ export XDG_CACHE_HOME="$test_root/cache"
 export NVIM_ROLE=parent
 export NVIM_WORKSPACE_TMUX_SOCKET="$socket_name"
 export NVIM_WORKSPACE_SOCKET_DIR="$test_root/sockets"
+export NVIM_WORKSPACE_CHILD_INIT="$test_root/child-init.lua"
 export WORKSPACE_POC_TEST_ROOT="$test_root"
 export WORKSPACE_POC_TEST_SCRIPT="$config/scripts/workspace_agent.py"
 export WORKSPACE_POC_TEST_CONFIG="$config"
 
 WORKSPACE_POC_TEST_FILE="$repo_root/tests/ai_switch.lua" \
+  nvim --headless --clean --cmd "set rtp^=$config" "+luafile $repo_root/tests/run_nvim.lua"
+WORKSPACE_POC_TEST_FILE="$repo_root/tests/plugin_loader.lua" \
   nvim --headless --clean --cmd "set rtp^=$config" "+luafile $repo_root/tests/run_nvim.lua"
 
 for stage in create reopen; do

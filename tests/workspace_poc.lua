@@ -21,7 +21,8 @@ end
 
 local function inspect(path)
   return child(path, [[return { pid = vim.fn.getpid(), cwd = vim.fn.getcwd(),
-    modified = vim.bo.modified, line = vim.api.nvim_buf_get_lines(0, 0, 1, false)[1] }]])
+    modified = vim.bo.modified, line = vim.api.nvim_buf_get_lines(0, 0, 1, false)[1],
+    config = vim.g.workspace_poc_test_config }]])
 end
 
 if stage == 'create' then
@@ -42,6 +43,7 @@ if stage == 'create' then
     vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'unsaved work survives' })
     return vim.fn.getpid()
   ]])
+  assert(inspect(first).config == true, 'child did not load the configured init.lua')
   vim.cmd.stopinsert()
   vim.api.nvim_set_current_win(sidebar)
   local expanded_viewport_width = vim.api.nvim_win_get_width(viewport_win)
