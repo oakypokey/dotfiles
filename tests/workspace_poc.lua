@@ -292,6 +292,36 @@ if stage == 'create' then
   assert(closed_editor.code == 0, closed_editor.stderr)
   assert(vim.wait(4500, function() return ghost_editor_visible() == false end, 100),
     'missing editor window remained in workspace')
+  local ghost_line
+  for index, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
+    if line:find(' ghost', 1, true) then
+      ghost_line = index
+      assert(line:find('○ ghost', 1, true), 'workspace with no editor has broken status formatting')
+      break
+    end
+  end
+  assert(ghost_line, 'workspace disappeared with its editor')
+  vim.cmd.stopinsert()
+  vim.api.nvim_set_current_win(sidebar)
+  vim.api.nvim_win_set_cursor(sidebar, { ghost_line, 0 })
+  local editor_key
+  for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(sidebar_buf, 'n')) do
+    if mapping.lhs == 'e' then editor_key = mapping.callback; break end
+  end
+  assert(editor_key, 'editor shortcut is missing')
+  editor_key()
+  assert(ghost_editor_visible(), 'editor shortcut did not recreate the editor window')
+  local first_ghost_pid = child(ghost, 'return vim.fn.getpid()')
+  closed_editor = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'kill-window', '-t', ghost_session .. ':editor' }, { text = true }):wait()
+  assert(closed_editor.code == 0, closed_editor.stderr)
+  assert(vim.wait(4500, function() return ghost_editor_visible() == false end, 100),
+    'reopened editor row did not disappear after closing')
+  click_sidebar(' ghost')
+  assert(ghost_editor_visible(), 'workspace click did not recreate its editor')
+  assert(child(ghost, 'return vim.fn.getpid()') ~= first_ghost_pid,
+    'workspace click reused the closed editor process')
+  add(first)
   local removed_ghost = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
     'kill-session', '-t', ghost_session }, { text = true }):wait()
   assert(removed_ghost.code == 0, removed_ghost.stderr)

@@ -278,10 +278,9 @@ refresh = function()
         rows[workspace_line] = { kind = 'workspace', item = item, git = group.git, name = group.name }
         local editor_exists = agents.has_editor(item)
         local editor_alive = editor_exists and socket_alive(item.socket)
-        local marker = item.id == active_id and '●' or editor_alive and '○' or '×'
+        local marker = item.id == active_id and '●' or '○'
         lines[workspace_line] = '    ' .. marker .. ' ' .. fit(item.label, 22)
-        styles[workspace_line] = item.id == active_id and 'WorkspacePocActive'
-          or editor_alive and 'WorkspacePocMuted' or 'WorkspacePocError'
+        styles[workspace_line] = item.id == active_id and 'WorkspacePocActive' or 'WorkspacePocMuted'
         if editor_exists then
           local editor_line = #lines + 1
           rows[editor_line] = { kind = 'editor', item = item, git = group.git, name = group.name }
@@ -389,11 +388,45 @@ local function detach_viewport()
   viewport_buf = nil
 end
 
+local function child_command(socket)
+  local child_init = vim.fn.fnamemodify(vim.env.NVIM_WORKSPACE_CHILD_INIT or
+    vim.fs.joinpath(config_dir, 'init.lua'), ':p')
+  assert(uv.fs_stat(child_init), 'child init.lua does not exist: ' .. child_init)
+  local child_config_dir = vim.fs.dirname(child_init)
+  local bootstrap = 'lua vim.opt.rtp:prepend(' .. vim.json.encode(child_config_dir) .. ')'
+  return table.concat({
+    'env -u NVIM', 'NVIM_ROLE=child', vim.fn.shellescape(vim.v.progpath),
+    '--cmd', vim.fn.shellescape(bootstrap), '-u', vim.fn.shellescape(child_init),
+    '--listen', vim.fn.shellescape(socket),
+  }, ' ')
+end
+
+local function prepare_child_socket(socket)
+  if not uv.fs_stat(socket) then return end
+  assert(not socket_alive(socket), 'child RPC socket is still active: ' .. socket)
+  assert(uv.fs_unlink(socket), 'cannot remove stale RPC socket: ' .. socket)
+end
+
+local function ensure_editor(item)
+  if agents.has_editor(item) then return agents.editor(item) end
+  local stat = uv.fs_stat(item.path)
+  assert(stat and stat.type == 'directory',
+    'workspace directory no longer exists: ' .. item.path)
+  ensure_socket_dir()
+  prepare_child_socket(item.socket)
+  local result = tmux { 'new-window', '-d', '-t', item.name, '-n', 'editor', '-c', item.path,
+    child_command(item.socket) }
+  assert(result.code == 0, result.stderr)
+  agents.editor(item)
+  assert(vim.wait(3000, function() return socket_alive(item.socket) end, 50),
+    'editor started but its RPC socket is not ready: ' .. item.socket)
+end
+
 local function switch(item, target)
   if not item then return end
   if not viewport_win or not vim.api.nvim_win_is_valid(viewport_win) then return end
   if target == 'editor' then
-    if agents.has_editor(item) then agents.editor(item) end
+    ensure_editor(item)
   elseif target then
     agents.attach(item, target)
   end
@@ -502,18 +535,8 @@ local function add(path)
     end
     error('existing tmux session lacks matching workspace metadata: ' .. name)
   end
-  if uv.fs_stat(socket) and not socket_alive(socket) then assert(uv.fs_unlink(socket), 'cannot remove stale RPC socket') end
-  local child_init = vim.fn.fnamemodify(vim.env.NVIM_WORKSPACE_CHILD_INIT or
-    vim.fs.joinpath(config_dir, 'init.lua'), ':p')
-  assert(uv.fs_stat(child_init), 'child init.lua does not exist: ' .. child_init)
-  local child_config_dir = vim.fs.dirname(child_init)
-  local bootstrap = 'lua vim.opt.rtp:prepend(' .. vim.json.encode(child_config_dir) .. ')'
-  local child_command = table.concat({
-    'env -u NVIM', 'NVIM_ROLE=child', vim.fn.shellescape(vim.v.progpath),
-    '--cmd', vim.fn.shellescape(bootstrap), '-u', vim.fn.shellescape(child_init),
-    '--listen', vim.fn.shellescape(socket),
-  }, ' ')
-  local result = tmux { 'new-session', '-d', '-s', name, '-c', real, '-n', 'editor', child_command }
+  prepare_child_socket(socket)
+  local result = tmux { 'new-session', '-d', '-s', name, '-c', real, '-n', 'editor', child_command(socket) }
   assert(result.code == 0, result.stderr)
   result = tmux { 'set-option', '-t', name, '@workspace_path', real }
   assert(result.code == 0, result.stderr)
@@ -617,7 +640,7 @@ local function send_child_command(command)
     if found.id == active_id then item = found; break end
   end
   if not item then return vim.notify('No active child workspace', vim.log.levels.WARN) end
-  local selected, select_err = pcall(agents.editor, item)
+  local selected, select_err = pcall(ensure_editor, item)
   if not selected then return vim.notify(select_err, vim.log.levels.ERROR) end
   local ok, channel = pcall(vim.fn.sockconnect, 'pipe', item.socket, { rpc = true })
   if not ok or channel <= 0 then return vim.notify('Child RPC socket unavailable', vim.log.levels.ERROR) end
