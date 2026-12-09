@@ -1,13 +1,19 @@
--- Incremental prototype: persistent child viewports, RPC, and Git worktree creation.
--- tmux session options are the discovery source; there is no registry yet.
+-- Persistent child viewports, RPC, workspace registry, and Git worktree creation.
 local M = {}
 
 local uv = vim.uv
 local agents = require('workspace_poc.agents')
+local health = require('workspace_poc.health')
+local git = require('workspace_poc.git')
+local editor = require('workspace_poc.editor')
+local probe = require('workspace_poc.probe')
+local lifecycle = require('workspace_poc.lifecycle')
+local registry_store = require('workspace_poc.registry')
 local config_dir = vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)))
 local socket_name = vim.env.NVIM_WORKSPACE_TMUX_SOCKET or 'nvim-workspaces-poc'
 local socket_dir = vim.env.NVIM_WORKSPACE_SOCKET_DIR or ('/tmp/nvim-workspaces-' .. uv.getuid())
-local active_id
+local registry
+local active_item
 local sidebar_buf
 local sidebar_win
 local viewport_win
@@ -18,9 +24,7 @@ local collapsed = {}
 local sidebar_collapsed = false
 local agent_seen = {}
 local snacks
-local window_poller
-local window_poll_pending = false
-local window_signature
+local runtime
 local refresh
 local sidebar_ns = vim.api.nvim_create_namespace('workspace_poc_sidebar')
 local marquee_timer
@@ -89,7 +93,7 @@ local function animate_sidebar()
   if sidebar_collapsed or not sidebar_buf or not vim.api.nvim_buf_is_valid(sidebar_buf) then return end
   marquee_tick = marquee_tick + 1
   for line, row in pairs(marquee_rows) do
-    local value = row.prefix .. marquee_text(row.label, row.width, marquee_tick)
+    local value = row.prefix .. marquee_text(row.label, row.width, marquee_tick) .. (row.suffix or '')
     if vim.api.nvim_buf_get_lines(sidebar_buf, line - 1, line, false)[1] ~= value then
       vim.bo[sidebar_buf].modifiable = true
       vim.api.nvim_buf_set_lines(sidebar_buf, line - 1, line, false, { value })
@@ -123,37 +127,6 @@ local function tmux(args)
   return vim.system(cmd, { text = true }):wait(5000)
 end
 
-local function window_snapshot()
-  return { 'tmux', '-L', socket_name, 'list-windows', '-a', '-F',
-    '#{session_name}:#{window_id}:#{window_name}:#{@workspace_agent_id}' }
-end
-
-local function remember_windows()
-  local result = vim.system(window_snapshot(), { text = true }):wait(1000)
-  if result then window_signature = result.code == 0 and result.stdout or '' end
-end
-
-local function watch_windows()
-  window_poller = uv.new_timer()
-  window_poller:start(2500, 2500, function()
-    vim.schedule(function()
-      if not window_poller or window_poll_pending then return end
-      window_poll_pending = true
-      vim.system(window_snapshot(), { text = true }, function(result)
-        vim.schedule(function()
-          window_poll_pending = false
-          if not window_poller then return end
-          local current = result.code == 0 and result.stdout or ''
-          if current ~= window_signature then
-            window_signature = current
-            refresh()
-          end
-        end)
-      end)
-    end)
-  end)
-end
-
 local function ensure_socket_dir()
   local stat = uv.fs_stat(socket_dir)
   if not stat then
@@ -166,48 +139,11 @@ end
 
 local function identity(path)
   local real = uv.fs_realpath(path)
-  assert(real and uv.fs_stat(real).type == 'directory', 'directory does not exist: ' .. path)
+  local stat = real and uv.fs_stat(real)
+  assert(stat and stat.type == 'directory', 'directory does not exist: ' .. path)
+  assert(not real:find('[\t\r\n]'), 'workspace path contains a tab or newline: ' .. path)
   local id = vim.fn.sha256(real):sub(1, 12)
   return id, real, 'ws-' .. id, socket_dir .. '/' .. id .. '.sock'
-end
-
-local function sessions()
-  local result = tmux { 'list-sessions', '-F', '#{session_name}\t#{@workspace_path}' }
-  if result.code ~= 0 then return {} end
-  local found = {}
-  for line in result.stdout:gmatch('[^\n]+') do
-    local name, path = line:match('^([^\t]+)\t(.+)$')
-    local id = name and name:match('^ws%-(%x+)$')
-    if id and path then
-      found[#found + 1] = { id = id, name = name, path = path, socket = socket_dir .. '/' .. id .. '.sock' }
-    end
-  end
-  table.sort(found, function(a, b) return a.path < b.path end)
-  return found
-end
-
-local function socket_alive(path)
-  if not uv.fs_stat(path) then return false end
-  local ok, channel = pcall(vim.fn.sockconnect, 'pipe', path, { rpc = true })
-  if not ok or channel <= 0 then return false end
-  local alive = pcall(vim.rpcrequest, channel, 'nvim_get_api_info')
-  vim.fn.chanclose(channel)
-  return alive
-end
-
-local function project_for(path)
-  local common = vim.system({ 'git', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir' },
-    { text = true }):wait(1000)
-  if common.code == 0 then
-    local git_dir = vim.trim(common.stdout)
-    local project_path = vim.fn.fnamemodify(git_dir, ':h')
-    local project_name = vim.fn.fnamemodify(project_path, ':t')
-    local branch = vim.system({ 'git', '-C', path, 'symbolic-ref', '--quiet', '--short', 'HEAD' },
-      { text = true }):wait(1000)
-    return git_dir, project_name, branch.code == 0 and vim.trim(branch.stdout) or vim.fn.fnamemodify(path, ':t'), true, project_path
-  end
-  local parent = vim.fn.fnamemodify(path, ':h')
-  return parent, vim.fn.fnamemodify(parent, ':t'), vim.fn.fnamemodify(path, ':t'), false, parent
 end
 
 local function observe_agent(item, agent)
@@ -241,9 +177,9 @@ refresh = function()
   marquee_tick = 0
   marquee_rows = {}
   if sidebar_collapsed then
-    local marker = ' ›'
-    for _, item in ipairs(sessions()) do
-      for _, agent in ipairs(agents.list(item)) do
+    local marker = runtime.snapshot.status == 'disconnected' and ' ›!' or ' ›'
+    for _, item in ipairs(runtime.snapshot.items) do
+      for _, agent in ipairs(agents.list(item, item.windows)) do
         observe_agent(item, agent)
         local priority = agent_priority(agent)
         if priority == 3 then
@@ -259,7 +195,6 @@ refresh = function()
     vim.api.nvim_buf_clear_namespace(sidebar_buf, sidebar_ns, 0, -1)
     vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, 0, 0,
       { end_col = #marker, hl_group = marker:find('!', 1, true) and 'WorkspacePocAttention' or 'WorkspacePocHeader' })
-    remember_windows()
     return
   end
   local lines = {
@@ -267,6 +202,8 @@ refresh = function()
     '  [a] Add   [w] Worktree',
     '  [A] Agent [e] Editor',
     '  [r] Refresh [b] Fold',
+    '  [s] Stop  [u] Unregister',
+    '  [W] Discover [d] Review',
     '  : Parent   :: Child',
     '  ────────────────────────',
   }
@@ -276,18 +213,29 @@ refresh = function()
     [3] = 'WorkspacePocHint',
     [4] = 'WorkspacePocHint',
     [5] = 'WorkspacePocHint',
-    [6] = 'WorkspacePocMuted',
+    [6] = 'WorkspacePocHint',
+    [7] = 'WorkspacePocHint',
+    [8] = 'WorkspacePocMuted',
   }
   local agent_markers = {}
-  local found = sessions()
+  local found = runtime.snapshot.items
+  if runtime.snapshot.registry_error then
+    lines[#lines + 1] = '  Registry unavailable'
+    styles[#lines] = 'WorkspacePocError'
+  end
+  if runtime.snapshot.status == 'disconnected' then
+    lines[#lines + 1] = '  tmux disconnected'
+    styles[#lines] = 'WorkspacePocError'
+  end
   local groups = {}
   local total_agents, working_agents, attention_agents = 0, 0, 0
   for _, item in ipairs(found) do
-    local key, name, label, is_git, main_path = project_for(item.path)
+    local project = item.project
+    local key, name, label, is_git, main_path = project.key, project.name, project.label, project.git, project.main_path
     if not groups[key] then groups[key] = { key = key, name = name, git = is_git, workspaces = {} } end
-    if not groups[key].source or item.path == main_path or item.id == active_id then groups[key].source = item end
+    if not groups[key].source or item.path == main_path or active_item and item.id == active_item.id then groups[key].source = item end
     item.label = label
-    item.agent_states = agents.list(item)
+    item.agent_states = agents.list(item, item.windows)
     for _, agent in ipairs(item.agent_states) do
       observe_agent(item, agent)
       local priority = agent_priority(agent)
@@ -314,21 +262,35 @@ refresh = function()
       for _, item in ipairs(group.workspaces) do
         local workspace_line = #lines + 1
         rows[workspace_line] = { kind = 'workspace', item = item, git = group.git, name = group.name }
-        local editor_exists = agents.has_editor(item)
-        local editor_alive = editor_exists and socket_alive(item.socket)
-        local marker = item.id == active_id and '●' or '○'
+        local editor_status = item.editor_status
+        if runtime.snapshot.status == 'disconnected' then editor_status = 'disconnected' end
+        local marker = active_item and item.id == active_item.id and '●' or '○'
         local workspace_prefix = '    ' .. marker .. ' '
-        lines[workspace_line] = workspace_prefix .. marquee_text(item.label, 22, marquee_tick)
-        styles[workspace_line] = item.id == active_id and 'WorkspacePocActive' or 'WorkspacePocMuted'
-        if vim.fn.strdisplaywidth(item.label) > 22 then
-          marquee_rows[workspace_line] = { prefix = workspace_prefix, label = item.label, width = 22,
+        local label = item.label
+        if item.path_missing then
+          label = label .. ' [missing]'
+        elseif not item.running then
+          label = label .. ' [stopped]'
+        end
+        local count = item.git_dirty_count
+        local suffix = count and count > 0 and (' *' .. count) or ''
+        local available = 22 - #suffix
+        lines[workspace_line] = workspace_prefix .. marquee_text(label, available, marquee_tick) .. suffix
+        styles[workspace_line] = active_item and item.id == active_item.id and 'WorkspacePocActive' or 'WorkspacePocMuted'
+        if vim.fn.strdisplaywidth(label) > available then
+          marquee_rows[workspace_line] = { prefix = workspace_prefix, label = label, width = available, suffix = suffix,
             style = styles[workspace_line] }
         end
-        if editor_exists then
+        if item.editor_window then
           local editor_line = #lines + 1
           rows[editor_line] = { kind = 'editor', item = item, git = group.git, name = group.name }
-          lines[editor_line] = string.format('      %s Editor', editor_alive and '○' or '×')
-          styles[editor_line] = editor_alive and 'WorkspacePocMuted' or 'WorkspacePocError'
+          if editor_status == 'disconnected' then
+            lines[editor_line] = '      × Editor disconnected'
+            styles[editor_line] = 'WorkspacePocError'
+          else
+            lines[editor_line] = editor_status == 'connected' and '      ○ Editor' or '      … Editor'
+            styles[editor_line] = 'WorkspacePocMuted'
+          end
         end
         for _, agent in ipairs(item.agent_states) do
           local agent_line = #lines + 1
@@ -374,7 +336,8 @@ refresh = function()
     lines[#lines + 1] = ''
   end
   if #found == 0 then
-    lines[#lines + 1] = '  No workspaces yet'
+    lines[#lines + 1] = runtime.snapshot.status == 'checking' and '  Discovering workspaces'
+      or '  No workspaces yet'
     styles[#lines] = 'WorkspacePocMuted'
   else
     lines[#lines + 1] = fit(string.format('  %d projects · %d spaces', #ordered, #found), 28)
@@ -398,7 +361,6 @@ refresh = function()
     vim.api.nvim_buf_set_extmark(sidebar_buf, sidebar_ns, line - 1, column,
       { end_col = column + #agent_symbol, hl_group = group })
   end
-  remember_windows()
 end
 
 local function focus_viewport()
@@ -441,31 +403,69 @@ local function child_command(socket)
   local child_config_dir = vim.fs.dirname(child_init)
   local bootstrap = 'lua vim.opt.rtp:prepend(' .. vim.json.encode(child_config_dir) .. ')'
   return table.concat({
-    'env -u NVIM', 'NVIM_ROLE=child', vim.fn.shellescape(vim.v.progpath),
+    'exec env -u NVIM', 'NVIM_ROLE=child', vim.fn.shellescape(vim.v.progpath),
     '--cmd', vim.fn.shellescape(bootstrap), '-u', vim.fn.shellescape(child_init),
     '--listen', vim.fn.shellescape(socket),
   }, ' ')
 end
 
 local function prepare_child_socket(socket)
-  if not uv.fs_stat(socket) then return end
-  assert(not socket_alive(socket), 'child RPC socket is still active: ' .. socket)
+  local original = uv.fs_lstat(socket)
+  if not original then return end
+  assert(original.type == 'socket', 'child RPC path is not a socket: ' .. socket)
+  local connected
+  local pipe = uv.new_pipe(false)
+  pipe:connect(socket, function(err) connected = err or true end)
+  vim.wait(1000, function() return connected ~= nil end, 20)
+  pipe:close()
+  local current = uv.fs_lstat(socket)
+  if not current then return end
+  assert(type(connected) == 'string' and connected:match('^ECONNREFUSED')
+    and current.dev == original.dev and current.ino == original.ino,
+    'child RPC socket may still be active: ' .. socket .. ' (' .. tostring(connected) .. ')')
   assert(uv.fs_unlink(socket), 'cannot remove stale RPC socket: ' .. socket)
 end
 
+local function project_at_registration(path)
+  local metadata = health.project(path)
+  if vim.fn.executable('git') ~= 1 then return metadata end
+  local opts = { text = true, clear_env = true, env = git.env() }
+  local common = vim.system({ 'git', '-C', path, 'rev-parse', '--path-format=absolute', '--git-common-dir' },
+    opts):wait(1000)
+  if common.code == 0 then
+    metadata.key = vim.trim(common.stdout)
+    metadata.main_path = vim.fs.dirname(metadata.key)
+    metadata.name = vim.fs.basename(metadata.main_path)
+    metadata.git = true
+    local branch = vim.system({ 'git', '-C', path, 'symbolic-ref', '--quiet', '--short', 'HEAD' },
+      opts):wait(1000)
+    if branch.code == 0 then metadata.label = vim.trim(branch.stdout) end
+  end
+  return metadata
+end
+
 local function ensure_editor(item)
-  if agents.has_editor(item) then return agents.editor(item) end
-  local stat = uv.fs_stat(item.path)
-  assert(stat and stat.type == 'directory',
-    'workspace directory no longer exists: ' .. item.path)
-  ensure_socket_dir()
-  prepare_child_socket(item.socket)
-  local result = tmux { 'new-window', '-d', '-t', item.name, '-n', 'editor', '-c', item.path,
-    child_command(item.socket) }
-  assert(result.code == 0, result.stderr)
-  agents.editor(item)
-  assert(vim.wait(3000, function() return socket_alive(item.socket) end, 50),
-    'editor started but its RPC socket is not ready: ' .. item.socket)
+  lifecycle.with_registry(registry, function(records)
+    local session = lifecycle.session(tmux, item)
+    if not records[item.id] then
+      local id = identity(item.path)
+      assert(id == item.id, 'workspace identity no longer matches: ' .. item.path)
+      assert(registry.put({ id = item.id, path = item.path, project = project_at_registration(item.path) }))
+    end
+    if session and agents.has_editor(item) then return agents.editor(item) end
+    local id = identity(item.path)
+    assert(id == item.id, 'workspace identity no longer matches: ' .. item.path)
+    ensure_socket_dir()
+    prepare_child_socket(item.socket)
+    local command = child_command(item.socket)
+    local args = session and { 'new-window', '-d', '-t', session, '-n', 'editor', '-c', item.path, command }
+      or { 'new-session', '-d', '-s', item.name, '-c', item.path, '-n', 'editor', command,
+        ';', 'set-option', '-t', item.name, '@workspace_path', item.path }
+    local result = tmux(args)
+    assert(result.code == 0, result.stderr)
+    agents.editor(item)
+  end)
+  runtime.request()
 end
 
 local function switch(item, target)
@@ -476,14 +476,15 @@ local function switch(item, target)
   elseif target then
     agents.attach(item, target)
   end
-  if active_id == item.id and viewport_buf and vim.api.nvim_buf_is_valid(viewport_buf)
+  if active_item and active_item.id == item.id and viewport_buf and vim.api.nvim_buf_is_valid(viewport_buf)
     and viewport_job and vim.fn.jobwait({ viewport_job }, 0)[1] == -1 then
     focus_viewport()
+    runtime.request()
     refresh()
     return
   end
   detach_viewport()
-  active_id = item.id
+  active_item = item
   vim.api.nvim_set_current_win(viewport_win)
   viewport_buf = vim.api.nvim_create_buf(false, false)
   vim.api.nvim_win_set_buf(viewport_win, viewport_buf)
@@ -493,15 +494,17 @@ local function switch(item, target)
     { 'env', '-u', 'TMUX', 'tmux', '-L', socket_name, 'attach-session', '-t', item.name }, {
       on_exit = function()
         vim.schedule(function()
-          if active_id == item.id and viewport_buf == attached_buf then
-            active_id = nil
+          if active_item and active_item.id == item.id and viewport_buf == attached_buf then
+            active_item = nil
+            viewport_job = nil
+            detach_viewport()
             refresh()
           end
         end)
       end,
     })
   if not ok or job <= 0 then
-    active_id = nil
+    active_item = nil
     detach_viewport()
     refresh()
     error(ok and 'failed to attach workspace terminal' or job)
@@ -520,6 +523,7 @@ local function switch(item, target)
   end, { buffer = viewport_buf, desc = 'Open parent command line' })
   vim.keymap.set('t', '<C-g>:', ':', { buffer = viewport_buf, desc = 'Send literal colon to child' })
   focus_viewport()
+  runtime.request()
   refresh()
 end
 
@@ -549,6 +553,7 @@ local function open_agent(name)
   local function start(provider, session_name)
     if not provider then return end
     local ok, err = pcall(function()
+      ensure_editor(item)
       agents.start(item, provider, session_name)
       switch(item)
     end)
@@ -572,32 +577,18 @@ M.register_agent_provider = agents.register
 M.agent_status = agents.list
 
 local function add(path)
-  ensure_socket_dir()
   local id, real, name, socket = identity(path)
-  local existing = tmux { 'has-session', '-t', name }
-  if existing.code == 0 then
-    for _, item in ipairs(sessions()) do
-      if item.id == id then switch(item, 'editor'); return end
-    end
-    error('existing tmux session lacks matching workspace metadata: ' .. name)
-  end
-  prepare_child_socket(socket)
-  local result = tmux { 'new-session', '-d', '-s', name, '-c', real, '-n', 'editor', child_command(socket) }
-  assert(result.code == 0, result.stderr)
-  result = tmux { 'set-option', '-t', name, '@workspace_path', real }
-  assert(result.code == 0, result.stderr)
-  refresh()
-  for _, item in ipairs(sessions()) do
-    if item.id == id then switch(item, 'editor'); return end
-  end
+  switch({ id = id, name = name, path = real, socket = socket }, 'editor')
 end
 
 local function branch_check(source, branch, new_branch)
   assert(branch ~= '', 'branch name is required')
-  local valid = vim.system({ 'git', 'check-ref-format', '--branch', branch }, { text = true }):wait(5000)
+  local opts = { text = true, clear_env = true, env = git.env() }
+  local valid = vim.system({ 'git', 'check-ref-format', 'refs/heads/' .. branch }, opts):wait(5000)
+  assert(not branch:match('^-'), 'invalid branch name: ' .. branch)
   assert(valid.code == 0, 'invalid branch name: ' .. branch)
   local exists = vim.system({ 'git', '-C', source, 'show-ref', '--quiet', '--verify', 'refs/heads/' .. branch },
-    { text = true }):wait(5000)
+    opts):wait(5000)
   if new_branch then
     assert(exists.code ~= 0, 'branch already exists: ' .. branch)
   else
@@ -614,8 +605,9 @@ end
 function M.create_worktree(source_path, branch, target_path, opts)
   opts = opts or {}
   local source = assert(uv.fs_realpath(source_path), 'source workspace does not exist')
-  local _, _, _, is_git = project_for(source)
-  assert(is_git, 'select a Git project or workspace')
+  local system_opts = { text = true, clear_env = true, env = git.env() }
+  local project = vim.system({ 'git', '-C', source, 'rev-parse', '--git-common-dir' }, system_opts):wait(1000)
+  assert(project.code == 0, 'select a Git project or workspace')
   branch = vim.trim(branch or '')
   branch_check(source, branch, opts.new_branch == true)
   assert(target_path and target_path ~= '', 'worktree path is required')
@@ -629,7 +621,7 @@ function M.create_worktree(source_path, branch, target_path, opts)
   else
     vim.list_extend(args, { target, branch })
   end
-  local result = vim.system(args, { text = true }):wait()
+  local result = vim.system(args, system_opts):wait()
   assert(result.code == 0, vim.trim(result.stderr))
   local ok, err = pcall(add, target)
   if not ok then error('worktree created at ' .. target .. ', but child launch failed: ' .. tostring(err)) end
@@ -660,45 +652,223 @@ local function prompt_worktree()
     end)
 end
 
-local function status()
-  local item
-  for _, found in ipairs(sessions()) do
-    if found.id == active_id then item = found; break end
-  end
-  if not item then return vim.notify('No active workspace', vim.log.levels.WARN) end
-  local ok, channel = pcall(vim.fn.sockconnect, 'pipe', item.socket, { rpc = true })
-  if not ok or channel <= 0 then return vim.notify('Child RPC socket unavailable', vim.log.levels.WARN) end
-  local success, result = pcall(vim.rpcrequest, channel, 'nvim_exec_lua', [[
-    return { cwd = vim.fn.getcwd(), file = vim.api.nvim_buf_get_name(0),
-      modified = vim.bo.modified, pid = vim.fn.getpid() }
-  ]], {})
-  vim.fn.chanclose(channel)
-  if success then
-    vim.notify(vim.inspect(result))
+local function eval_child(item, expression, arg, callback)
+  editor.eval(socket_name, item, expression, arg, callback)
+end
+
+local function rpc_result(result, on_success)
+  if result.status == 'ok' then
+    if on_success then on_success(result.value) end
+  elseif result.status == 'unavailable' then
+    vim.notify('Child RPC socket unavailable', vim.log.levels.WARN)
+  elseif result.status == 'timeout' then
+    vim.notify('Child RPC timed out', vim.log.levels.WARN)
+  elseif result.status == 'identity_mismatch' then
+    vim.notify('Child RPC socket belongs to a different editor', vim.log.levels.ERROR)
   else
-    vim.notify('Child RPC failed: ' .. tostring(result), vim.log.levels.ERROR)
+    vim.notify('Child RPC failed', vim.log.levels.ERROR)
   end
 end
 
-local function send_child_command(command)
-  local item
-  for _, found in ipairs(sessions()) do
-    if found.id == active_id then item = found; break end
+local function status()
+  local item = active_item
+  if not item then return vim.notify('No active workspace', vim.log.levels.WARN) end
+  eval_child(item, [[vim.json.encode({
+    cwd = vim.fn.getcwd(), file = vim.api.nvim_buf_get_name(0),
+    modified = vim.bo.modified, pid = vim.fn.getpid(),
+  })]], nil, function(result)
+    rpc_result(result, function(value)
+      local ok, decoded = pcall(vim.json.decode, value)
+      if ok then
+        vim.notify(vim.inspect(decoded))
+      else
+        vim.notify('Child RPC returned an invalid status', vim.log.levels.ERROR)
+      end
+    end)
+  end)
+end
+
+local function send_child(item, expression, arg)
+  local function send(attempt)
+    eval_child(item, expression, arg, function(result)
+      -- Retry only when no connection was made, so a command cannot run twice.
+      if result.status == 'unavailable' and attempt < 3 then
+        vim.defer_fn(function() send(attempt + 1) end, 150)
+      else
+        rpc_result(result)
+      end
+    end)
   end
+  send(1)
+end
+
+local function send_child_command(command)
+  local item = active_item
   if not item then return vim.notify('No active child workspace', vim.log.levels.WARN) end
   local selected, select_err = pcall(ensure_editor, item)
   if not selected then return vim.notify(select_err, vim.log.levels.ERROR) end
-  local ok, channel = pcall(vim.fn.sockconnect, 'pipe', item.socket, { rpc = true })
-  if not ok or channel <= 0 then return vim.notify('Child RPC socket unavailable', vim.log.levels.ERROR) end
-  local success, err = pcall(vim.rpcrequest, channel, 'nvim_exec_lua', [[
-    local command = ...
-    vim.schedule(function()
-      local ok, result = pcall(vim.cmd, command)
-      if not ok then vim.notify('Child command failed: ' .. tostring(result), vim.log.levels.ERROR) end
+  send_child(item, [[vim.schedule_wrap(function(command)
+    local ok, result = pcall(vim.cmd, command)
+    if not ok then vim.notify("Child command failed: " .. tostring(result), vim.log.levels.ERROR) end
+  end)(_A) or 1]], command)
+end
+
+local function request_refresh()
+  runtime.request(true)
+  refresh()
+end
+
+local function workspace_for_lifecycle(path)
+  if not path then
+    return assert(selected_workspace(), 'Select a workspace or project')
+  end
+  local absolute = vim.fs.normalize(vim.fn.fnamemodify(path, ':p'), { expand_env = false })
+  local real = uv.fs_realpath(absolute)
+  if not real then
+    for parent in vim.fs.parents(absolute) do
+      local existing = uv.fs_realpath(parent)
+      if existing then
+        local suffix = absolute:sub(#parent + (parent == '/' and 1 or 2))
+        real = suffix == '' and existing or vim.fs.joinpath(existing, suffix)
+        break
+      end
+    end
+  end
+  real = real or absolute
+  local id = vim.fn.sha256(real):sub(1, 12)
+  return { id = id, path = real, name = 'ws-' .. id, socket = vim.fs.joinpath(socket_dir, id .. '.sock') }
+end
+
+function M.stop_workspace(path, callback)
+  local item = workspace_for_lifecycle(path)
+  lifecycle.stop(tmux, socket_name, registry, item, function(stopped, err)
+    request_refresh()
+    if callback then return callback(stopped, err) end
+    if err then vim.notify(err, vim.log.levels.WARN) end
+  end)
+end
+
+function M.unregister_workspace(path)
+  local item = workspace_for_lifecycle(path)
+  lifecycle.with_registry(registry, function(records)
+    assert(records[item.id], 'Workspace is already unregistered')
+    lifecycle.assert_inactive(tmux, item)
+    assert(registry.remove(item.id))
+  end)
+  request_refresh()
+end
+
+function M.with_inactive_workspace(path, action)
+  local item = workspace_for_lifecycle(path)
+  return lifecycle.with_registry(registry, function(records)
+    lifecycle.assert_inactive(tmux, item)
+    return action(item.path, records[item.id])
+  end)
+end
+
+local function lifecycle_command(action, path)
+  local ok, err = pcall(action, path)
+  if not ok then vim.notify(err, vim.log.levels.WARN) end
+end
+
+local function git_workspace(path)
+  local item = path and workspace_for_lifecycle(path) or selected_workspace() or active_item
+  return assert(item, 'Select a Git workspace or project')
+end
+
+function M.discover_worktrees(path)
+  local source = git_workspace(path)
+  git.list_worktrees(source.path, function(worktrees, err)
+    if not worktrees then return vim.notify(err, vim.log.levels.ERROR) end
+    local available = vim.tbl_filter(function(tree)
+      local stat = uv.fs_stat(tree.path)
+      return not tree.bare and not tree.prunable and stat and stat.type == 'directory'
+    end, worktrees)
+    if #available == 0 then return vim.notify('No available worktrees', vim.log.levels.WARN) end
+    vim.ui.select(available, {
+      prompt = 'Register and open Git worktree',
+      format_item = function(tree) return (tree.branch or 'detached HEAD') .. '  ' .. vim.fn.strtrans(tree.path) end,
+    }, function(tree)
+      if not tree then return end
+      -- The picker can stay open while a different repository takes over this path.
+      git.list_worktrees(source.path, function(current, list_err)
+        if not current then return vim.notify(list_err, vim.log.levels.ERROR) end
+        for _, entry in ipairs(current) do
+          if entry.path == tree.path and not entry.bare and not entry.prunable then
+            return lifecycle_command(add, tree.path)
+          end
+        end
+        vim.notify('Worktree changed during selection. Try again', vim.log.levels.WARN)
+      end)
     end)
-  ]], { command })
-  vim.fn.chanclose(channel)
-  if not success then vim.notify('Child RPC failed: ' .. tostring(err), vim.log.levels.ERROR) end
+  end)
+end
+
+function M.review_worktree(path)
+  local item = git_workspace(path)
+  switch(item, 'editor')
+  send_child(item, [[vim.schedule_wrap(function(args)
+    local ok, err = pcall(function() assert(loadfile(args.script))()(args.path) end)
+    if not ok then vim.notify(tostring(err), vim.log.levels.ERROR) end
+  end)(_A) or 1]], { path = item.path, script = vim.fs.joinpath(config_dir, 'lua/workspace_poc/review.lua') })
+end
+
+function M.archive_worktree(path)
+  local item = git_workspace(path)
+  local original = assert(uv.fs_stat(item.path), 'Worktree directory is unavailable')
+  local repository = assert(git.repository_identity(item.path))
+  vim.ui.select({ 'Keep worktree', 'Archive worktree' }, {
+    prompt = 'Archive and lock Git worktree beside ' .. vim.fn.strtrans(item.path) .. '?',
+  }, function(_, choice)
+    if choice ~= 2 then return end
+    local ok, archive = pcall(M.with_inactive_workspace, item.path, function(target, record)
+      assert(record, 'Register the worktree before archiving it')
+      assert(target == item.path, 'Worktree path changed during confirmation')
+      local current = uv.fs_stat(target)
+      assert(current and current.dev == original.dev and current.ino == original.ino,
+        'Worktree changed during confirmation. Try again')
+      assert(vim.deep_equal(repository, assert(git.repository_identity(target))),
+        'Repository changed during confirmation. Try again')
+      assert(record.project.git and repository.path == uv.fs_realpath(record.project.key),
+        'Repository changed since registration. Unregister the old entry first')
+      local trees = assert(git.list_worktrees(target))
+      local primary = assert(trees[1], 'Cannot identify the primary worktree')
+      local tree = vim.iter(trees):find(function(entry) return uv.fs_realpath(entry.path) == target end)
+      assert(tree and tree ~= primary, 'Select a linked worktree to archive. The primary worktree is protected')
+      assert(not tree.locked and not tree.prunable, 'Worktree is locked or unavailable')
+      vim.notify('Checking and archiving worktree at ' .. vim.fn.strtrans(target))
+      vim.cmd.redraw()
+      local archived, result = git.archive_worktree(primary.path, target)
+      assert(archived, result)
+      return result
+    end)
+    request_refresh()
+    if not ok then return vim.notify(archive, vim.log.levels.WARN) end
+    vim.notify('Worktree moved to archive at ' .. vim.fn.strtrans(archive)
+      .. '. Git still records it at its old path. From the verified original repository, run git worktree repair '
+      .. vim.fn.shellescape(archive) .. ' before using the archive with Git. Use Unregister to remove the original workspace entry')
+  end)
+end
+
+function M.delete_branch(branch, path)
+  local item = git_workspace(path)
+  local function confirm(ref)
+    if not ref or ref == '' then return end
+    local original, reason = git.branch_identity(item.path, ref)
+    if not original then return vim.notify(reason, vim.log.levels.WARN) end
+    vim.ui.select({ 'Keep branch', 'Delete branch' }, {
+      prompt = 'Delete local branch ' .. ref .. ' (' .. original.oid:sub(1, 12) .. ') in '
+        .. vim.fn.strtrans(item.path) .. '?',
+    }, function(_, choice)
+      if choice ~= 2 then return end
+      local invoked, ok, err = pcall(git.delete_branch, item.path, ref, original)
+      if not invoked or not ok then return vim.notify(err or ok, vim.log.levels.WARN) end
+      request_refresh()
+      vim.notify('Deleted local branch ' .. ref)
+    end)
+  end
+  if branch then return confirm(branch) end
+  vim.ui.input({ prompt = 'Local branch to delete: ' }, confirm)
 end
 
 function M.setup()
@@ -706,7 +876,22 @@ function M.setup()
   setup_highlights()
   setup_snacks()
   ensure_socket_dir()
-  agents.setup { socket_dir = socket_dir, tmux = tmux, on_change = refresh }
+  local state = vim.fn.stdpath('state')
+  vim.fn.mkdir(state, 'p', 448)
+  registry = registry_store.new(vim.env.NVIM_WORKSPACE_REGISTRY_DIR or
+    vim.fs.joinpath(state, 'workspace-poc-' .. vim.fn.sha256(socket_name):sub(1, 12)))
+  agents.setup {
+    socket_dir = socket_dir,
+    tmux = tmux,
+    on_change = refresh,
+    eval_child = eval_child,
+    start_guard = function(item, action)
+      return lifecycle.with_registry(registry, function()
+        assert(lifecycle.session(tmux, item), 'Open the workspace before starting an agent')
+        return action()
+      end)
+    end,
+  }
   vim.o.number = false
   vim.o.laststatus = 0
   vim.o.mouse = 'a'
@@ -770,9 +955,21 @@ function M.setup()
     end)
   end, { buffer = sidebar_buf, desc = 'Add workspace' })
   vim.keymap.set('n', 'w', prompt_worktree, { buffer = sidebar_buf, desc = 'Create Git worktree' })
+  vim.keymap.set('n', 'W', function() lifecycle_command(M.discover_worktrees) end,
+    { buffer = sidebar_buf, desc = 'Discover and open Git worktrees' })
+  vim.keymap.set('n', 'd', function() lifecycle_command(M.review_worktree) end,
+    { buffer = sidebar_buf, desc = 'Review Git changes in child editor' })
+  vim.keymap.set('n', 'X', function() lifecycle_command(M.archive_worktree) end,
+    { buffer = sidebar_buf, desc = 'Archive a stopped Git worktree' })
+  vim.keymap.set('n', 'D', function() lifecycle_command(M.delete_branch) end,
+    { buffer = sidebar_buf, desc = 'Delete a merged local branch' })
   vim.keymap.set('n', 'b', M.toggle_sidebar, { buffer = sidebar_buf, desc = 'Fold workspace sidebar' })
-  vim.keymap.set('n', 'r', refresh, { buffer = sidebar_buf, desc = 'Refresh workspaces' })
+  vim.keymap.set('n', 'r', request_refresh, { buffer = sidebar_buf, desc = 'Refresh workspaces' })
   vim.keymap.set('n', 'A', function() open_agent() end, { buffer = sidebar_buf, desc = 'Start or attach agent' })
+  vim.keymap.set('n', 's', function() lifecycle_command(M.stop_workspace) end,
+    { buffer = sidebar_buf, desc = 'Stop workspace editor' })
+  vim.keymap.set('n', 'u', function() lifecycle_command(M.unregister_workspace) end,
+    { buffer = sidebar_buf, desc = 'Unregister stopped workspace' })
   vim.keymap.set('n', 'e', function()
     local item = selected_workspace()
     if not item then return end
@@ -781,19 +978,44 @@ function M.setup()
   end, { buffer = sidebar_buf, desc = 'Focus child editor' })
   vim.api.nvim_create_user_command('WorkspacePocAdd', function(opts) add(opts.args) end,
     { nargs = 1, complete = 'dir' })
-  vim.api.nvim_create_user_command('WorkspacePocRefresh', refresh, {})
+  vim.api.nvim_create_user_command('WorkspacePocRefresh', request_refresh, {})
   vim.api.nvim_create_user_command('WorkspacePocStatus', status, {})
+  for name, action in pairs({
+    DiscoverWorktrees = M.discover_worktrees,
+    ReviewWorktree = M.review_worktree,
+    ArchiveWorktree = M.archive_worktree,
+  }) do
+    vim.api.nvim_create_user_command('WorkspacePoc' .. name, function(opts)
+      lifecycle_command(action, opts.args ~= '' and opts.args or nil)
+    end, { nargs = '?', complete = 'dir' })
+  end
+  vim.api.nvim_create_user_command('WorkspacePocDeleteBranch', function(opts)
+    lifecycle_command(M.delete_branch, opts.args ~= '' and opts.args or nil)
+  end, { nargs = '?' })
+  vim.api.nvim_create_user_command('WorkspacePocStop', function(opts)
+    lifecycle_command(M.stop_workspace, opts.args ~= '' and opts.args or nil)
+  end, { nargs = '?', complete = 'dir' })
+  vim.api.nvim_create_user_command('WorkspacePocUnregister', function(opts)
+    lifecycle_command(M.unregister_workspace, opts.args ~= '' and opts.args or nil)
+  end, { nargs = '?', complete = 'dir' })
   vim.api.nvim_create_user_command('WorkspacePocAgent', function(opts) open_agent(opts.args ~= '' and opts.args or nil) end,
     { nargs = '?', complete = function() return agents.available() end })
   vim.api.nvim_create_autocmd('VimResized', { callback = function() refresh() end })
   vim.api.nvim_create_autocmd('VimLeavePre', { callback = function()
-    if window_poller then window_poller:stop(); window_poller:close(); window_poller = nil end
+    runtime.close()
+    probe.close()
     if marquee_timer then marquee_timer:stop(); marquee_timer:close(); marquee_timer = nil end
     agents.close()
     detach_viewport()
   end })
+  runtime = health.start {
+    socket_name = socket_name,
+    socket_dir = socket_dir,
+    read_registry = registry.read,
+    on_change = refresh,
+    probe_editor = function(item, callback) editor.health(socket_name, item, callback) end,
+  }
   refresh()
-  watch_windows()
   marquee_timer = uv.new_timer()
   marquee_timer:start(400, 400, function() vim.schedule(animate_sidebar) end)
 end
