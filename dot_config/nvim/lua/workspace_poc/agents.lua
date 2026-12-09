@@ -2,8 +2,10 @@
 local M = {}
 
 local uv = vim.uv
+local eval_child
 local providers = {}
 local tmux
+local start_guard
 local state_dir
 local watcher
 local poller
@@ -84,8 +86,8 @@ function M.available()
   return names
 end
 
-function M.list(item)
-  local names = windows(item)
+function M.list(item, names)
+  names = names or windows(item)
   local known = {}
   local scan = uv.fs_scandir(state_dir)
   if scan then
@@ -152,12 +154,13 @@ function M.attach(item, agent_id)
   local provider = assert(state.provider, 'child agent provider is missing')
   M.editor(item)
   local socket = item.socket or vim.fs.joinpath(vim.fs.dirname(state_dir), item.id .. '.sock')
-  local channel = assert(vim.fn.sockconnect('pipe', socket, { rpc = true }), 'child RPC unavailable')
-  assert(channel > 0, 'child RPC unavailable')
-  local ok, err = pcall(vim.rpcrequest, channel, 'nvim_exec_lua',
-    'vim.schedule(function() require("integrations.' .. provider .. '").focus() end)', {})
-  vim.fn.chanclose(channel)
-  assert(ok, err)
+  eval_child(vim.tbl_extend('force', item, { socket = socket }), [[vim.schedule_wrap(function(provider)
+    require("integrations." .. provider).focus()
+  end)(_A) or 1]], provider, function(result)
+    if result.status ~= 'ok' then
+      vim.notify('Child agent RPC ' .. result.status .. ': ' .. agent_id, vim.log.levels.ERROR)
+    end
+  end)
 end
 
 function M.editor(item)
@@ -165,7 +168,7 @@ function M.editor(item)
   assert(result.code == 0, result.stderr)
 end
 
-function M.start(item, name, session_name)
+local function start(item, name, session_name)
   local provider = assert(providers[name], 'unknown agent provider: ' .. name)
   local label = session_name and vim.trim(session_name) or nil
   if label then
@@ -213,8 +216,14 @@ function M.start(item, name, session_name)
   return agent_id
 end
 
+function M.start(item, name, session_name)
+  return start_guard(item, function() return start(item, name, session_name) end)
+end
+
 function M.setup(opts)
   tmux = assert(opts.tmux)
+  eval_child = opts.eval_child
+  start_guard = assert(opts.start_guard)
   state_dir = vim.fs.joinpath(assert(opts.socket_dir), 'agents')
   if not uv.fs_stat(state_dir) then assert(uv.fs_mkdir(state_dir, 448), 'cannot create agent state directory') end
   local stat = assert(uv.fs_stat(state_dir))
