@@ -1,0 +1,59 @@
+local route = require('workspace_poc.terminal_route')
+local socket = assert(vim.env.NVIM_WORKSPACE_TMUX_SOCKET)
+local root = assert(vim.uv.fs_realpath(vim.env.WORKSPACE_POC_TEST_ROOT))
+local item = { name = 'ws-similar-suffix', path = root .. '/one space' }
+
+local function tmux(args)
+  return vim.system(vim.list_extend({ 'tmux', '-L', socket }, args),
+    { text = true, cwd = root .. '/two' }):wait(3000)
+end
+
+local function tmux_ok(args)
+  local result = tmux(args)
+  assert(result.code == 0, result.stderr)
+  return vim.trim(result.stdout)
+end
+
+local target = '=' .. item.name .. ':'
+tmux_ok { 'new-session', '-d', '-s', item.name, '-n', 'agent-codex', '-c', item.path }
+tmux_ok { 'set-option', '-t', target, '@workspace_path', item.path }
+tmux_ok { 'set-option', '-w', '-t', target, '@workspace_agent_id', 'codex-ab12' }
+local window = tmux_ok { 'display-message', '-p', '-t', target, '#{window_id}' }
+local initial_width = assert(tonumber(tmux_ok { 'display-message', '-p', '-t', target, '#{pane_width}' }))
+
+local function panes()
+  local value = tmux_ok { 'display-message', '-p', '-t', target .. window, '#{window_panes}' }
+  return tonumber(value)
+end
+
+assert(not route.route(tmux, { name = 'ws-similar', path = item.path }, 'split|term'),
+  'a nonexistent workspace matched another session by prefix')
+assert(not route.route(tmux, { name = item.name, path = root .. '/two' }, 'split|term'),
+  'the agent window belongs to a different workspace path')
+assert(panes() == 1, 'a rejected route still split the tmux window')
+
+assert(route.route(tmux, item, 'vsplit|term') and panes() == 2, 'vertical route did not split the agent window')
+local split_path = tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_current_path}' }
+assert(split_path == item.path, 'the new terminal inherited the caller directory: ' .. split_path)
+local widths = tmux_ok { 'list-panes', '-t', target .. window, '-F', '#{pane_width}' }
+assert(assert(tonumber(widths:match('^%d+'))) < initial_width, 'vertical route did not create side-by-side panes')
+assert(route.route(tmux, item, 'split | terminal') and panes() == 3, 'horizontal route did not split the agent window')
+
+local linked_session = 'ws-linked'
+tmux_ok { 'new-session', '-d', '-s', linked_session, '-n', 'editor' }
+tmux_ok { 'link-window', '-s', target .. window, '-t', '=' .. linked_session .. ':' }
+assert(not route.route(tmux, item, 'split|term'), 'a shared agent window was treated as belonging to one workspace')
+assert(panes() == 3, 'routing into a shared window split it')
+tmux_ok { 'kill-session', '-t', '=' .. linked_session }
+
+tmux_ok { 'new-window', '-t', target, '-n', 'editor' }
+assert(not route.route(tmux, item, 'vsplit|term'), 'the editor window was treated as an agent window')
+assert(panes() == 3, 'routing from the editor changed the agent window')
+
+for _, command in ipairs { 'vsplit', 'split', 'vsplit|term extra', 'write', 'split|term | write' } do
+  assert(not route.route(function() error('unexpected tmux command') end, item, command),
+    'unrecognized command was routed: ' .. command)
+end
+
+tmux_ok { 'kill-session', '-t', '=' .. item.name }
+print('workspace_poc terminal route: ok')

@@ -3,9 +3,9 @@ local M = {}
 local probe = require('workspace_poc.probe')
 local rpc = require('workspace_poc.rpc')
 
-local function lookup(socket_name, item, callback)
+local function lookup(socket_name, item, callback, timeout)
   local fields = '#{session_name}\t#{==:#{window_name},editor}\t#{pane_pid}\t#{pane_dead}\t#{window_linked}\t#{@workspace_path}'
-  probe.run({ 'tmux', '-L', socket_name, 'list-panes', '-s', '-t', '=' .. item.name, '-F', fields }, 1000,
+  probe.run({ 'tmux', '-L', socket_name, 'list-panes', '-s', '-t', '=' .. item.name, '-F', fields }, timeout or 1000,
     function(result)
       if result.timed_out then return callback(nil, { status = 'timeout' }) end
       if result.code ~= 0 then return callback(nil, { status = 'unavailable' }) end
@@ -25,11 +25,12 @@ local function lookup(socket_name, item, callback)
     end)
 end
 
-function M.eval(socket_name, item, expression, arg, callback)
+function M.eval(socket_name, item, expression, arg, callback, opts)
+  local timeout = opts and opts.timeout
   lookup(socket_name, item, function(pid, failure)
     if not pid then return callback(failure) end
-    rpc.eval_lua(item.socket, expression, arg, callback, { expected_pid = pid })
-  end)
+    rpc.eval_lua(item.socket, expression, arg, callback, { expected_pid = pid, timeout = timeout })
+  end, timeout)
 end
 
 function M.health(socket_name, item, callback)

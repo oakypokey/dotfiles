@@ -41,6 +41,12 @@ WORKSPACE_POC_TEST_FILE="$repo_root/tests/workspace_poc_rpc.lua" \
 WORKSPACE_POC_TEST_FILE="$repo_root/tests/workspace_poc_registry.lua" \
   nvim --headless --clean --cmd "set rtp^=$config" "+luafile $repo_root/tests/run_nvim.lua"
 
+WORKSPACE_POC_TEST_FILE="$repo_root/tests/workspace_poc_terminal_route.lua" \
+  nvim --headless --clean --cmd "set rtp^=$config" "+luafile $repo_root/tests/run_nvim.lua"
+
+WORKSPACE_POC_TEST_FILE="$repo_root/tests/workspace_poc_agent_view.lua" \
+  nvim --headless --clean --cmd "set rtp^=$config" "+luafile $repo_root/tests/run_nvim.lua"
+
 WORKSPACE_POC_TEST_FILE="$repo_root/tests/workspace_poc_git.lua" \
   nvim --headless --clean --cmd "set rtp^=$config" "+luafile $repo_root/tests/run_nvim.lua"
 

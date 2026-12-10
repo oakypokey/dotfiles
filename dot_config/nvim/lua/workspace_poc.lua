@@ -8,6 +8,7 @@ local git = require('workspace_poc.git')
 local editor = require('workspace_poc.editor')
 local probe = require('workspace_poc.probe')
 local lifecycle = require('workspace_poc.lifecycle')
+local terminal_route = require('workspace_poc.terminal_route')
 local registry_store = require('workspace_poc.registry')
 local config_dir = vim.fs.dirname(vim.fs.dirname(debug.getinfo(1, 'S').source:sub(2)))
 local socket_name = vim.env.NVIM_WORKSPACE_TMUX_SOCKET or 'nvim-workspaces-poc'
@@ -313,23 +314,26 @@ refresh = function()
             table.insert(children_by_parent[parent_id], child)
           end
           local visited = {}
-          local function draw_children(parent_id, prefix, depth)
-            if depth > 8 then return end
-            local siblings = children_by_parent[parent_id] or {}
+          local function draw_children(siblings, prefix)
             for index, child in ipairs(siblings) do
               if not visited[child.id] then
                 visited[child.id] = true
                 local branch = index == #siblings and '└' or '├'
                 local child_line = #lines + 1
-                rows[child_line] = { kind = 'subagent', item = item, agent_id = agent.id }
+                rows[child_line] = { kind = 'subagent', item = item, agent_id = agent.id, child_id = child.id }
                 lines[child_line] = fit(string.format('       %s%s %s %s #%s', prefix, branch,
                   agent_symbol, child.label, child.id:sub(-4)), 28)
                 agent_markers[child_line] = status_highlight(child.status)
-                draw_children(child.id, prefix .. (index == #siblings and '  ' or '│ '), depth + 1)
+                local indent = vim.fn.strdisplaywidth(prefix) < 10
+                  and prefix .. (index == #siblings and '  ' or '│ ') or prefix
+                draw_children(children_by_parent[child.id] or {}, indent)
               end
             end
           end
-          draw_children('', '', 1)
+          draw_children(children_by_parent[''] or {}, '')
+          for _, child in ipairs(agent.children) do
+            if not visited[child.id] then draw_children({ child }, '') end
+          end
         end
       end
     end
@@ -396,16 +400,20 @@ local function detach_viewport()
   viewport_buf = nil
 end
 
-local function child_command(socket)
+local function child_command(item)
   local child_init = vim.fn.fnamemodify(vim.env.NVIM_WORKSPACE_CHILD_INIT or
     vim.fs.joinpath(config_dir, 'init.lua'), ':p')
   assert(uv.fs_stat(child_init), 'child init.lua does not exist: ' .. child_init)
   local child_config_dir = vim.fs.dirname(child_init)
   local bootstrap = 'lua vim.opt.rtp:prepend(' .. vim.json.encode(child_config_dir) .. ')'
   return table.concat({
-    'exec env -u NVIM', 'NVIM_ROLE=child', vim.fn.shellescape(vim.v.progpath),
+    'exec env -u NVIM', 'NVIM_ROLE=child',
+    'NVIM_WORKSPACE_PATH=' .. vim.fn.shellescape(item.path),
+    'NVIM_WORKSPACE_TMUX_SOCKET=' .. vim.fn.shellescape(socket_name),
+    'NVIM_WORKSPACE_SOCKET_DIR=' .. vim.fn.shellescape(socket_dir),
+    vim.fn.shellescape(vim.v.progpath),
     '--cmd', vim.fn.shellescape(bootstrap), '-u', vim.fn.shellescape(child_init),
-    '--listen', vim.fn.shellescape(socket),
+    '--listen', vim.fn.shellescape(item.socket),
   }, ' ')
 end
 
@@ -457,7 +465,7 @@ local function ensure_editor(item)
     assert(id == item.id, 'workspace identity no longer matches: ' .. item.path)
     ensure_socket_dir()
     prepare_child_socket(item.socket)
-    local command = child_command(item.socket)
+    local command = child_command(item)
     local args = session and { 'new-window', '-d', '-t', session, '-n', 'editor', '-c', item.path, command }
       or { 'new-session', '-d', '-s', item.name, '-c', item.path, '-n', 'editor', command,
         ';', 'set-option', '-t', item.name, '@workspace_path', item.path }
@@ -535,8 +543,11 @@ local function activate_row(line)
   elseif row.kind == 'project' then
     collapsed[row.key] = not collapsed[row.key]
     refresh()
+  elseif row.kind == 'subagent' then
+    local ok, err = pcall(agents.view, row.item, row.agent_id, row.child_id)
+    if not ok then vim.notify(err, vim.log.levels.ERROR) end
   else
-    local target = (row.kind == 'agent' or row.kind == 'subagent') and row.agent_id or 'editor'
+    local target = row.kind == 'agent' and row.agent_id or 'editor'
     local ok, err = pcall(switch, row.item, target)
     if not ok then vim.notify(err, vim.log.levels.ERROR) end
   end
@@ -705,6 +716,9 @@ end
 local function send_child_command(command)
   local item = active_item
   if not item then return vim.notify('No active child workspace', vim.log.levels.WARN) end
+  local routed, route_result = pcall(terminal_route.route, tmux, item, command)
+  if not routed then return vim.notify('Could not create agent terminal split: ' .. tostring(route_result), vim.log.levels.ERROR) end
+  if route_result then return focus_viewport() end
   local selected, select_err = pcall(ensure_editor, item)
   if not selected then return vim.notify(select_err, vim.log.levels.ERROR) end
   send_child(item, [[vim.schedule_wrap(function(command)
@@ -882,6 +896,7 @@ function M.setup()
     vim.fs.joinpath(state, 'workspace-poc-' .. vim.fn.sha256(socket_name):sub(1, 12)))
   agents.setup {
     socket_dir = socket_dir,
+    tmux_socket_name = socket_name,
     tmux = tmux,
     on_change = refresh,
     eval_child = eval_child,
