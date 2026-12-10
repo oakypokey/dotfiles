@@ -15,6 +15,10 @@ function M.env(context)
   local path = vim.fs.joinpath(vim.fs.dirname(context.script), 'opencode-workspace-plugin.js')
   plugins[#plugins + 1] = vim.uri_from_fname(path)
   config.plugin = plugins
+  if context.editor_mcp then
+    config.mcp = config.mcp or {}
+    config.mcp.workspace_editor = { type = 'local', command = context.editor_mcp, enabled = true }
+  end
   return {
     OPENCODE_CONFIG_CONTENT = vim.json.encode(config),
     NVIM_WORKSPACE_AGENT_SCRIPT = context.script,
