@@ -235,6 +235,10 @@ local function start(item, name, session_name)
   assert(result.code == 0, result.stderr)
   result = tmux { 'set-option', '-w', '-t', item.name .. ':' .. window, '@workspace_agent_id', agent_id }
   assert(result.code == 0, result.stderr)
+  local root = tmux { 'display-message', '-p', '-t', item.name .. ':' .. window, '#{pane_id}' }
+  assert(root.code == 0 and vim.trim(root.stdout or ''):match('^%%%d+$'), root.stderr)
+  result = tmux { 'set-option', '-p', '-t', vim.trim(root.stdout), '@workspace_agent_root', '1' }
+  assert(result.code == 0, result.stderr)
   result = tmux { 'select-window', '-t', item.name .. ':' .. window }
   assert(result.code == 0, result.stderr)
   return agent_id

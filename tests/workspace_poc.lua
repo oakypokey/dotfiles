@@ -291,6 +291,41 @@ if stage == 'create' then
   child(first, ('vim.api.nvim_win_set_buf(0, %d)'):format(original_buf))
   click_sidebar('Editor', 'main')
   assert(active_window(id) == 'editor', 'editor row did not select the child editor')
+  local spare = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'new-window', '-d', '-t', agent_item.name, '-n', 'terminal-holding', '-c', first, 'sleep 30' },
+    { text = true }):wait()
+  assert(spare.code == 0, spare.stderr)
+  local spare_id = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'display-message', '-p', '-t', agent_item.name .. ':terminal-holding', '#{window_id}' },
+    { text = true }):wait()
+  assert(spare_id.code == 0, spare_id.stderr)
+  local terminal_name = 'terminal-' .. vim.trim(spare_id.stdout):sub(2)
+  local renamed = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'rename-window', '-t', agent_item.name .. ':terminal-holding', terminal_name },
+    { text = true }):wait()
+  assert(renamed.code == 0, renamed.stderr)
+  vim.cmd.WorkspacePocRefresh()
+  assert(vim.wait(3000, function() return sidebar_contains(sidebar_buf, 'Terminal ' .. terminal_name:match('%d+$')) end, 25),
+    'surviving terminal did not appear in the sidebar')
+  click_sidebar('Terminal ' .. terminal_name:match('%d+$'))
+  assert(active_window(id) == terminal_name, 'terminal row did not select the surviving pane')
+  local close_map
+  for _, mapping in ipairs(vim.api.nvim_get_keymap('c')) do
+    if mapping.lhs == '<CR>' then close_map = mapping.callback; break end
+  end
+  assert(close_map, 'parent child-command mapping is missing')
+  local previous_type, previous_line = vim.fn.getcmdtype, vim.fn.getcmdline
+  vim.fn.getcmdtype = function() return ':' end
+  vim.fn.getcmdline = function() return ':q' end
+  assert(close_map() == '<C-c>', '::q was not routed by the parent')
+  vim.fn.getcmdtype, vim.fn.getcmdline = previous_type, previous_line
+  assert(vim.wait(3000, function()
+    local windows = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+      'list-windows', '-t', agent_item.name, '-F', '#{window_name}' }, { text = true }):wait()
+    return windows.code == 0 and not windows.stdout:find(terminal_name, 1, true)
+  end, 25), '::q did not close the selected terminal view')
+  assert(inspect(first).pid == one, '::q on a terminal closed the child editor')
+  click_sidebar('Editor', 'main')
   click_sidebar('fake: #' .. first_agent:sub(-4))
   click_sidebar('main')
   assert(active_window(id) == 'editor', 'workspace row did not return to editor')

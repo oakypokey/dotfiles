@@ -293,6 +293,14 @@ refresh = function()
             styles[editor_line] = 'WorkspacePocMuted'
           end
         end
+        for window_name in pairs(item.windows or {}) do
+          if window_name:match('^terminal%-%d+$') then
+            local terminal_line = #lines + 1
+            rows[terminal_line] = { kind = 'terminal', item = item, window_name = window_name }
+            lines[terminal_line] = '      ○ Terminal ' .. window_name:match('%d+$')
+            styles[terminal_line] = 'WorkspacePocMuted'
+          end
+        end
         for _, agent in ipairs(item.agent_states) do
           local agent_line = #lines + 1
           rows[agent_line] = { kind = 'agent', item = item, agent_id = agent.id }
@@ -481,6 +489,10 @@ local function switch(item, target)
   if not viewport_win or not vim.api.nvim_win_is_valid(viewport_win) then return end
   if target == 'editor' then
     ensure_editor(item)
+  elseif target and target:match('^terminal%-%d+$') then
+    assert(item.windows and item.windows[target] == true, 'terminal window is no longer available')
+    local result = tmux({ 'select-window', '-t', '=' .. item.name .. ':' .. target })
+    assert(result.code == 0, result.stderr)
   elseif target then
     agents.attach(item, target)
   end
@@ -557,7 +569,8 @@ local function activate_row(line)
     local ok, err = pcall(agents.view, row.item, row.agent_id, row.child_id)
     if not ok then vim.notify(err, vim.log.levels.ERROR) end
   else
-    local target = row.kind == 'agent' and row.agent_id or 'editor'
+    local target = row.kind == 'agent' and row.agent_id
+      or row.kind == 'terminal' and row.window_name or 'editor'
     local ok, err = pcall(switch, row.item, target)
     if not ok then vim.notify(err, vim.log.levels.ERROR) end
   end
@@ -733,6 +746,7 @@ local function send_child_command(command)
   if not closed then return vim.notify('Could not close agent terminal: ' .. tostring(handled), vim.log.levels.ERROR) end
   if handled then
     if close_message then vim.notify(close_message, vim.log.levels.WARN) end
+    if not close_message then runtime.request(true) end
     return focus_viewport()
   end
   local selected, select_err = pcall(ensure_editor, item)

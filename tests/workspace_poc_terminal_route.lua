@@ -16,6 +16,7 @@ end
 
 local target = '=' .. item.name .. ':'
 tmux_ok { 'new-session', '-d', '-s', item.name, '-n', 'agent-codex', '-c', item.path }
+tmux_ok { 'new-window', '-d', '-t', target, '-n', 'editor', '-c', item.path }
 tmux_ok { 'set-option', '-t', target, '@workspace_path', item.path }
 tmux_ok { 'set-option', '-w', '-t', target, '@workspace_agent_id', 'codex-ab12' }
 local window = tmux_ok { 'display-message', '-p', '-t', target, '#{window_id}' }
@@ -43,14 +44,24 @@ assert(split_pane ~= agent_pane, 'new terminal was not selected')
 assert(route.navigate(tmux, item, 'left'), 'could not navigate to the agent pane')
 assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' } == agent_pane,
   'left navigation did not focus the agent')
-local handled, warning = route.close(tmux, item, 'q')
-assert(handled and warning and panes() == 2, '::q on the agent should not close the editor or agent')
-assert(route.navigate(tmux, item, 'right'), 'could not navigate back to the terminal')
+assert(route.close(tmux, item, 'q') and panes() == 1, '::q did not close the focused agent pane')
 assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' } == split_pane,
-  'right navigation did not focus the terminal')
-assert(route.close(tmux, item, 'q') and panes() == 1, '::q did not close the active terminal pane')
-assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' } == agent_pane,
-  'closing the terminal also closed the agent')
+  'closing the agent also closed its neighboring terminal')
+assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{window_name}' }
+  == 'terminal-' .. window:sub(2), 'surviving terminal was not renamed')
+assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{@workspace_agent_id}' } == '',
+  'surviving terminal still advertises a closed agent')
+assert(route.route(tmux, item, 'vsplit|term') and panes() == 2)
+assert(route.navigate(tmux, item, 'left'), 'could not navigate in the surviving terminal window')
+assert(route.close(tmux, item, 'q') and panes() == 1, '::q did not close a surviving terminal pane')
+assert(route.close(tmux, item, 'q'), '::q did not close the last terminal pane')
+assert(not (tmux_ok { 'list-windows', '-t', item.name, '-F', '#{window_id}' }):find(window, 1, true),
+  'terminal window remained after its last pane closed')
+
+tmux_ok { 'new-window', '-t', target, '-n', 'agent-codex', '-c', item.path }
+tmux_ok { 'set-option', '-w', '-t', target, '@workspace_agent_id', 'codex-ab12' }
+window = tmux_ok { 'display-message', '-p', '-t', target, '#{window_id}' }
+agent_pane = tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' }
 assert(route.route(tmux, item, 'vsplit|term') and panes() == 2)
 assert(route.route(tmux, item, 'split | terminal') and panes() == 3, 'horizontal route did not split the agent window')
 
@@ -68,6 +79,15 @@ assert(not route.route(tmux, item, 'vsplit|term'), 'the editor window was treate
 assert(not route.close(tmux, item, 'q'), '::q from the editor was treated as an agent pane close')
 assert(not route.navigate(tmux, item, 'left'), 'editor window was treated as an agent pane')
 assert(panes() == 3, 'routing from the editor changed the agent window')
+
+tmux_ok { 'new-window', '-t', target, '-n', 'agent-solo', '-c', item.path }
+tmux_ok { 'set-option', '-w', '-t', target, '@workspace_agent_id', 'codex-solo' }
+local solo = tmux_ok { 'display-message', '-p', '-t', target, '#{window_id}' }
+assert(route.close(tmux, item, 'q'), '::q did not close the agent as the only pane')
+assert(not (tmux_ok { 'list-windows', '-t', item.name, '-F', '#{window_id}' }):find(solo, 1, true),
+  'solo agent window remained after ::q')
+assert((tmux_ok { 'list-windows', '-t', item.name, '-F', '#{window_name}' }):find('editor', 1, true),
+  'closing the solo agent also closed the editor')
 
 for _, command in ipairs { 'vsplit', 'split', 'vsplit|term extra', 'write', 'split|term | write' } do
   assert(not route.route(function() error('unexpected tmux command') end, item, command),
