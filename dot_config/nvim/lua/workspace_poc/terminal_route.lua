@@ -97,10 +97,11 @@ function M.close(tmux, item, command)
   local result = tmux({ 'list-panes', '-t', target,
     '-F', '#{pane_id}\t#{pane_active}\t#{@workspace_aux_terminal}\t#{@workspace_agent_root}' })
   assert(result.code == 0, result.stderr)
-  local active, oldest = nil, nil
+  local active, oldest, count = nil, nil, 0
   for line in (result.stdout or ''):gmatch('[^\n]+') do
     local pane, selected, aux, root = line:match('^(%%%d+)\t([01])\t([^\t]*)\t(.*)$')
     assert(pane, 'invalid tmux pane data')
+    count = count + 1
     local number = tonumber(pane:sub(2))
     if not oldest or number < oldest then oldest = number end
     if selected == '1' then active = { id = pane, number = number, aux = aux, root = root } end
@@ -110,6 +111,12 @@ function M.close(tmux, item, command)
   if closing_agent then
     if item.name:match('^wa%-') then
       result = tmux({ 'kill-session', '-t', session_id })
+    elseif count > 1 then
+      result = tmux({ 'rename-window', '-t', target, 'terminal-' .. target:match('@(%d+)$') })
+      assert(result.code == 0, result.stderr)
+      result = tmux({ 'set-option', '-wu', '-t', target, '@workspace_agent_id' })
+      assert(result.code == 0, result.stderr)
+      result = tmux({ 'kill-pane', '-t', active.id })
     else
       result = tmux({ 'kill-window', '-t', target })
     end

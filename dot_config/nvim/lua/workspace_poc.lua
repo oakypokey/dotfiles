@@ -520,7 +520,7 @@ local function switch(item, target)
   local attached_session = session
   -- The parent may itself run inside tmux. Clear its client marker for this attachment.
   local ok, job = pcall(vim.fn.termopen,
-    { 'env', '-u', 'TMUX', 'tmux', '-L', socket_name, 'attach-session', '-t', session }, {
+    { 'env', '-u', 'TMUX', 'tmux', '-L', socket_name, 'attach-session', '-t', '=' .. session }, {
       on_exit = function()
         vim.schedule(function()
           if active_item and active_item.id == item.id and viewport_buf == attached_buf

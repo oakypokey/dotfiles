@@ -44,9 +44,16 @@ assert(split_pane ~= agent_pane, 'new terminal was not selected')
 assert(route.navigate(tmux, item, 'left'), 'could not navigate to the agent pane')
 assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' } == agent_pane,
   'left navigation did not focus the agent')
-assert(route.close(tmux, item, 'q'), '::q did not close the focused agent window')
+assert(route.close(tmux, item, 'q') and panes() == 1, '::q did not close the focused legacy agent pane')
+assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' } == split_pane,
+  'closing a legacy agent also closed its neighboring terminal')
+assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{window_name}' }
+  == 'terminal-' .. window:sub(2), 'surviving legacy terminal was not renamed')
+assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{@workspace_agent_id}' } == '',
+  'surviving legacy terminal still advertises a closed agent')
+assert(route.close(tmux, item, 'q'), '::q did not close the last legacy terminal pane')
 assert(not (tmux_ok { 'list-windows', '-t', item.name, '-F', '#{window_id}' }):find(window, 1, true),
-  'agent window remained after its root pane closed')
+  'legacy terminal window remained after its last pane closed')
 assert((tmux_ok { 'list-windows', '-t', item.name, '-F', '#{window_name}' }):find('editor', 1, true),
   'agent quit closed the workspace editor')
 

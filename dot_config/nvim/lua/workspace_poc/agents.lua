@@ -297,20 +297,32 @@ local function start(item, name, session_name)
   vim.list_extend(command, agent_command)
   local quoted = {}
   for _, part in ipairs(command) do quoted[#quoted + 1] = vim.fn.shellescape(part) end
-  local result = tmux { 'new-session', '-d', '-s', agent_session, '-n', window, '-c', item.path,
-    'sleep 3600', ';', 'set-option', '-t', agent_session, '@workspace_path', item.path,
-    ';', 'set-option', '-t', agent_session, '@workspace_id', item.id,
-    ';', 'set-option', '-t', agent_session, '@workspace_agent_owner', agent_id,
-    ';', 'set-option', '-w', '-t', agent_session .. ':' .. window, '@workspace_agent_id', agent_id }
+  local result = tmux { 'new-session', '-d', '-P', '-F', '#{session_id}', '-s', agent_session,
+    '-n', window, '-c', item.path, 'sleep 3600' }
   assert(result.code == 0, result.stderr)
-  local root = tmux { 'display-message', '-p', '-t', agent_session .. ':' .. window, '#{pane_id}' }
-  assert(root.code == 0 and vim.trim(root.stdout or ''):match('^%%%d+$'), root.stderr)
-  result = tmux { 'set-option', '-p', '-t', vim.trim(root.stdout), '@workspace_agent_root', '1' }
-  assert(result.code == 0, result.stderr)
-  result = tmux { 'respawn-pane', '-k', '-c', item.path, '-t', vim.trim(root.stdout), table.concat(quoted, ' ') }
-  if result.code ~= 0 then
-    tmux { 'kill-session', '-t', '=' .. agent_session }
-    error(result.stderr)
+  local session_id = vim.trim(result.stdout or '')
+  assert(session_id:match('^%$%d+$'), 'tmux did not report the agent session ID')
+  local ok, err = pcall(function()
+    for _, args in ipairs {
+      { 'set-option', '-t', session_id, '@workspace_path', item.path },
+      { 'set-option', '-t', session_id, '@workspace_id', item.id },
+      { 'set-option', '-t', session_id, '@workspace_agent_owner', agent_id },
+      { 'set-option', '-w', '-t', session_id .. ':' .. window, '@workspace_agent_id', agent_id },
+    } do
+      local tagged = tmux(args)
+      assert(tagged.code == 0, tagged.stderr)
+    end
+    local root = tmux { 'display-message', '-p', '-t', session_id .. ':' .. window, '#{pane_id}' }
+    assert(root.code == 0 and vim.trim(root.stdout or ''):match('^%%%d+$'), root.stderr)
+    local pane = vim.trim(root.stdout)
+    local tagged = tmux { 'set-option', '-p', '-t', pane, '@workspace_agent_root', '1' }
+    assert(tagged.code == 0, tagged.stderr)
+    local started = tmux { 'respawn-pane', '-k', '-c', item.path, '-t', pane, table.concat(quoted, ' ') }
+    assert(started.code == 0, started.stderr)
+  end)
+  if not ok then
+    tmux { 'kill-session', '-t', session_id }
+    error(err)
   end
   return agent_id
 end
