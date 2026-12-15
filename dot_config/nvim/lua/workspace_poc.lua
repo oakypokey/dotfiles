@@ -20,6 +20,7 @@ local sidebar_win
 local viewport_win
 local viewport_buf
 local viewport_job
+local viewport_session
 local rows = {}
 local collapsed = {}
 local sidebar_collapsed = false
@@ -293,6 +294,14 @@ refresh = function()
             styles[editor_line] = 'WorkspacePocMuted'
           end
         end
+        for window_name in pairs(item.windows or {}) do
+          if window_name:match('^terminal%-%d+$') then
+            local terminal_line = #lines + 1
+            rows[terminal_line] = { kind = 'terminal', item = item, window_name = window_name }
+            lines[terminal_line] = '      ○ Terminal ' .. window_name:match('%d+$')
+            styles[terminal_line] = 'WorkspacePocMuted'
+          end
+        end
         for _, agent in ipairs(item.agent_states) do
           local agent_line = #lines + 1
           rows[agent_line] = { kind = 'agent', item = item, agent_id = agent.id }
@@ -398,6 +407,7 @@ local function detach_viewport()
     pcall(vim.api.nvim_buf_delete, viewport_buf, { force = true })
   end
   viewport_buf = nil
+  viewport_session = nil
 end
 
 local function child_command(item)
@@ -479,12 +489,18 @@ end
 local function switch(item, target)
   if not item then return end
   if not viewport_win or not vim.api.nvim_win_is_valid(viewport_win) then return end
+  local session = item.name
   if target == 'editor' then
     ensure_editor(item)
+  elseif target and target:match('^terminal%-%d+$') then
+    assert(item.windows and item.windows[target] == true, 'terminal window is no longer available')
+    local result = tmux({ 'select-window', '-t', '=' .. item.name .. ':' .. target })
+    assert(result.code == 0, result.stderr)
   elseif target then
-    agents.attach(item, target)
+    session = agents.attach(item, target) or item.name
   end
-  if active_item and active_item.id == item.id and viewport_buf and vim.api.nvim_buf_is_valid(viewport_buf)
+  if active_item and active_item.id == item.id and viewport_session == session
+    and viewport_buf and vim.api.nvim_buf_is_valid(viewport_buf)
     and viewport_job and vim.fn.jobwait({ viewport_job }, 0)[1] == -1 then
     focus_viewport()
     runtime.request()
@@ -493,6 +509,7 @@ local function switch(item, target)
   end
   detach_viewport()
   active_item = item
+  viewport_session = session
   -- Only the dedicated managed tmux server receives this option.
   local mouse = tmux({ 'set-option', '-g', 'mouse', 'on' })
   assert(mouse.code == 0, mouse.stderr)
@@ -500,12 +517,14 @@ local function switch(item, target)
   viewport_buf = vim.api.nvim_create_buf(false, false)
   vim.api.nvim_win_set_buf(viewport_win, viewport_buf)
   local attached_buf = viewport_buf
+  local attached_session = session
   -- The parent may itself run inside tmux. Clear its client marker for this attachment.
   local ok, job = pcall(vim.fn.termopen,
-    { 'env', '-u', 'TMUX', 'tmux', '-L', socket_name, 'attach-session', '-t', item.name }, {
+    { 'env', '-u', 'TMUX', 'tmux', '-L', socket_name, 'attach-session', '-t', '=' .. session }, {
       on_exit = function()
         vim.schedule(function()
-          if active_item and active_item.id == item.id and viewport_buf == attached_buf then
+          if active_item and active_item.id == item.id and viewport_buf == attached_buf
+            and viewport_session == attached_session then
             active_item = nil
             viewport_job = nil
             detach_viewport()
@@ -535,7 +554,8 @@ local function switch(item, target)
   vim.keymap.set('t', '<C-g>:', ':', { buffer = viewport_buf, desc = 'Send literal colon to child' })
   for key, direction in pairs({ h = 'left', j = 'down', k = 'up', l = 'right' }) do
     vim.keymap.set('t', '<C-g>' .. key, function()
-      local ok, result = pcall(terminal_route.navigate, tmux, item, direction)
+      local ok, result = pcall(terminal_route.navigate, tmux,
+        { name = viewport_session or item.name, path = item.path }, direction)
       if not ok then vim.notify(result, vim.log.levels.ERROR)
       elseif not result and viewport_job then vim.api.nvim_chan_send(viewport_job, '\007' .. key) end
     end, { buffer = viewport_buf, desc = 'Focus ' .. direction .. ' agent pane' })
@@ -557,7 +577,8 @@ local function activate_row(line)
     local ok, err = pcall(agents.view, row.item, row.agent_id, row.child_id)
     if not ok then vim.notify(err, vim.log.levels.ERROR) end
   else
-    local target = row.kind == 'agent' and row.agent_id or 'editor'
+    local target = row.kind == 'agent' and row.agent_id
+      or row.kind == 'terminal' and row.window_name or 'editor'
     local ok, err = pcall(switch, row.item, target)
     if not ok then vim.notify(err, vim.log.levels.ERROR) end
   end
@@ -575,8 +596,8 @@ local function open_agent(name)
     if not provider then return end
     local ok, err = pcall(function()
       ensure_editor(item)
-      agents.start(item, provider, session_name)
-      switch(item)
+      local agent_id = agents.start(item, provider, session_name)
+      switch(item, agent_id)
     end)
     if not ok then return vim.notify(err, vim.log.levels.ERROR) end
   end
@@ -726,16 +747,18 @@ end
 local function send_child_command(command)
   local item = active_item
   if not item then return vim.notify('No active child workspace', vim.log.levels.WARN) end
-  local routed, route_result = pcall(terminal_route.route, tmux, item, command)
+  local route_item = { name = viewport_session or item.name, path = item.path }
+  local routed, route_result = pcall(terminal_route.route, tmux, route_item, command)
   if not routed then return vim.notify('Could not create agent terminal split: ' .. tostring(route_result), vim.log.levels.ERROR) end
   if route_result then return focus_viewport() end
-  local closed, handled, close_message = pcall(terminal_route.close, tmux, item, command)
+  local closed, handled, close_message = pcall(terminal_route.close, tmux, route_item, command)
   if not closed then return vim.notify('Could not close agent terminal: ' .. tostring(handled), vim.log.levels.ERROR) end
   if handled then
     if close_message then vim.notify(close_message, vim.log.levels.WARN) end
+    if not close_message then runtime.request(true) end
     return focus_viewport()
   end
-  local selected, select_err = pcall(ensure_editor, item)
+  local selected, select_err = pcall(switch, item, 'editor')
   if not selected then return vim.notify(select_err, vim.log.levels.ERROR) end
   send_child(item, [[vim.schedule_wrap(function(command)
     local ok, result = pcall(vim.cmd, command)

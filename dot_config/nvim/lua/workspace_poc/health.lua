@@ -39,17 +39,27 @@ end
 local function parse_windows(stdout, socket_dir)
   local sessions = {}
   for line in stdout:gmatch('[^\n]+') do
-    local name, window_id, window, agent, path = line:match('^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]*)\t(.+)$')
-    local id = name and name:match('^ws%-(%x+)$')
+    local name, window_id, window, agent, path, workspace_id, owner =
+      line:match('^([^\t]+)\t([^\t]+)\t([^\t]+)\t([^\t]*)\t([^\t]+)\t([^\t]*)\t(.*)$')
+    local id = name and (name:match('^ws%-(%x+)$') or name:match('^wa%-(%x+)%-'))
+    local dedicated = name and name:match('^wa%-')
     if id and id ~= vim.fn.sha256(path):sub(1, 12) then path = uv.fs_realpath(path) or path end
-    if id and id == vim.fn.sha256(path):sub(1, 12) then
+    if id and id == vim.fn.sha256(path):sub(1, 12)
+      and (not dedicated or workspace_id == id and name == 'wa-' .. id .. '-' .. owner) then
       local item = sessions[id]
       if not item then
         item = { id = id, name = name, path = path, socket = vim.fs.joinpath(socket_dir, id .. '.sock'), windows = {} }
         sessions[id] = item
       end
-      item.windows[window] = agent ~= '' and agent or true
-      if window == 'editor' then item.editor_window = window_id end
+      if dedicated then
+        item.agent_sessions = item.agent_sessions or {}
+        item.agent_sessions[owner] = name
+        if agent == owner then item.windows[window] = agent end
+      else
+        item.windows[window] = agent ~= '' and agent or true
+        item.workspace_running = true
+        if window == 'editor' then item.editor_window = window_id end
+      end
     end
   end
   return sessions
@@ -134,8 +144,9 @@ function M.start(opts)
           project = record and record.project or M.project(path) }
       end
       item.registered = record ~= nil
-      item.running = found ~= nil
+      item.running = found and found.workspace_running or false
       item.windows = found and found.windows or {}
+      item.agent_sessions = found and found.agent_sessions or {}
       if item.editor_window ~= window then
         item.editor_window = window
         item.editor_pending = false
@@ -159,7 +170,7 @@ function M.start(opts)
     end
     pending = true
     probe.run({ 'tmux', '-L', opts.socket_name, 'list-windows', '-a', '-F',
-      '#{session_name}\t#{window_id}\t#{window_name}\t#{@workspace_agent_id}\t#{@workspace_path}' }, timeout, function(result)
+      '#{session_name}\t#{window_id}\t#{window_name}\t#{@workspace_agent_id}\t#{@workspace_path}\t#{@workspace_id}\t#{@workspace_agent_owner}' }, timeout, function(result)
       pending = false
       if not running then return end
       local missing = result.stderr and (result.stderr:find('no server running', 1, true)

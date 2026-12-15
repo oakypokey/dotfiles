@@ -49,6 +49,7 @@ def update(status=None, *, fresh=False, require_running=False, subagent=None, op
                         "id": os.environ.get("NVIM_WORKSPACE_AGENT_ID", provider),
                         "name": os.environ.get("NVIM_WORKSPACE_AGENT_NAME"),
                         "window": os.environ.get("NVIM_WORKSPACE_AGENT_WINDOW"),
+                        "tmux_session": os.environ.get("NVIM_WORKSPACE_AGENT_TMUX_SESSION"),
                         "sequence": 0}
         next_state = dict(previous)
         if fields.get("event") == "SessionStart" and fields.get("session_id") != previous.get("session_id"):
@@ -349,25 +350,52 @@ def opencode_event():
         pass
 
 
+def cleanup_agent_session():
+    session = os.environ.get("NVIM_WORKSPACE_AGENT_TMUX_SESSION")
+    socket = os.environ.get("NVIM_WORKSPACE_TMUX_SOCKET")
+    agent_id = os.environ.get("NVIM_WORKSPACE_AGENT_ID")
+    workspace_id = os.environ.get("NVIM_WORKSPACE_ID")
+    path = os.environ.get("NVIM_WORKSPACE_PATH")
+    if not all((session, socket, agent_id, workspace_id, path)):
+        return
+    try:
+        result = subprocess.run(
+            ["tmux", "-L", socket, "list-sessions", "-F",
+             "#{session_name}\t#{session_id}\t#{@workspace_id}\t#{@workspace_agent_owner}\t#{@workspace_path}"],
+            capture_output=True, text=True, timeout=1, check=True)
+        session_id = next((fields[1] for fields in (
+            line.split("\t") for line in result.stdout.splitlines())
+            if len(fields) == 5 and fields[0] == session and fields[2:] == [workspace_id, agent_id, path]), None)
+        if not session_id:
+            return
+        subprocess.run(["tmux", "-L", socket, "kill-session", "-t", session_id],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def run(argv):
     if not argv:
         raise ValueError("missing agent command")
     update("starting", fresh=True, running=True, pid=os.getpid(),
            origin=os.environ.get("NVIM_WORKSPACE_AGENT_ORIGIN", "tmux"), event="launch")
     try:
-        code = subprocess.call(argv)
-    except OSError:
-        update("error", running=False, event="launch_failed")
-        raise
-    path, _, _ = context()
-    try:
-        with open(path, encoding="utf-8") as handle:
-            previous = json.load(handle)
-    except (FileNotFoundError, ValueError):
-        previous = {}
-    status = "error" if code else ("turn_finished" if previous.get("status") == "turn_finished" else "inactive")
-    update(status, running=False, event="exit", exit_code=code)
-    return code
+        try:
+            code = subprocess.call(argv)
+        except OSError:
+            update("error", running=False, event="launch_failed")
+            raise
+        path, _, _ = context()
+        try:
+            with open(path, encoding="utf-8") as handle:
+                previous = json.load(handle)
+        except (FileNotFoundError, ValueError):
+            previous = {}
+        status = "error" if code else ("turn_finished" if previous.get("status") == "turn_finished" else "inactive")
+        update(status, running=False, event="exit", exit_code=code)
+        return code
+    finally:
+        cleanup_agent_session()
 
 
 def main():
