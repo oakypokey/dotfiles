@@ -4,6 +4,13 @@ local first = root .. '/one space'
 local second = root .. '/two'
 local other = root .. '/other project'
 
+local function sidebar_contains(buf, needle)
+  for _, line in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+    if line:find(needle, 1, true) then return true end
+  end
+  return false
+end
+
 local function sidebar_status(buf, needle, group)
   local namespace = assert(vim.api.nvim_get_namespaces().workspace_poc_sidebar)
   local marks = vim.api.nvim_buf_get_extmarks(buf, namespace, 0, -1, { details = true })
@@ -83,7 +90,13 @@ if stage == 'create' then
   assert(vim.api.nvim_get_current_win() == viewport_win, 'viewport focus failed')
   add(second)
   add(other)
-  local sidebar_lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(sidebar), 0, -1, false)
+  local sidebar_buf = vim.api.nvim_win_get_buf(sidebar)
+  assert(vim.wait(3000, function()
+    return sidebar_contains(sidebar_buf, '2 projects · 3 spaces')
+      and sidebar_contains(sidebar_buf, 'feature-two')
+      and sidebar_contains(sidebar_buf, '▾ other project')
+  end, 25), 'background worktree discovery did not finish')
+  local sidebar_lines = vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)
   local project_count = 0
   local main_count = 0
   local feature_count = 0
@@ -174,7 +187,9 @@ if stage == 'create' then
     assert(result.code == 0, result.stderr)
     return vim.trim(result.stdout)
   end
-  local sidebar_buf = vim.api.nvim_win_get_buf(sidebar)
+  assert(vim.wait(3000, function()
+    return sidebar_contains(sidebar_buf, 'fake: #' .. first_agent:sub(-4))
+  end, 25), 'background agent window discovery did not finish')
   local function click_sidebar(needle, after)
     local line
     local passed = after == nil
@@ -209,6 +224,67 @@ if stage == 'create' then
   assert(active_window(id) == 'agent-' .. first_agent, 'agent click did not select its window')
   assert(attached_session() == 'ws-' .. id,
     'agent click did not attach its workspace')
+  local original_buf = child(first, [[
+    local original = vim.api.nvim_get_current_buf()
+    local buffer = vim.api.nvim_create_buf(true, false)
+    vim.bo[buffer].bufhidden = 'hide'
+    vim.api.nvim_buf_set_name(buffer, vim.fs.joinpath(vim.fn.getcwd(), 'selection test.txt'))
+    vim.api.nvim_win_set_buf(0, buffer)
+    vim.api.nvim_buf_set_lines(buffer, 0, -1, false, { 'one two' })
+    vim.api.nvim_win_set_cursor(0, { 1, 4 })
+    vim.cmd('normal! v2l')
+    return original
+  ]])
+  local function editor_command(directory, socket_id)
+    return { vim.v.progpath, '--clean', '-l',
+      vim.env.WORKSPACE_POC_TEST_CONFIG .. '/scripts/workspace-context-mcp.lua',
+      vim.env.NVIM_WORKSPACE_TMUX_SOCKET, directory, root .. '/sockets/' .. socket_id .. '.sock' }
+  end
+  local function context_request(command)
+    local options = { text = true, stdin = vim.json.encode {
+      jsonrpc = '2.0', id = 1, method = 'tools/call', params = { name = 'editor_context' },
+    } .. '\n' }
+    local result = vim.system(command, options):wait(3500)
+    assert(result.code == 0, result.stderr)
+    return vim.json.decode(result.stdout).result
+  end
+  local function context_call(directory, socket_id)
+    return context_request(editor_command(directory, socket_id))
+  end
+  local directory = assert(vim.uv.fs_realpath(first))
+  local selected_context = context_call(directory, id)
+  assert(not selected_context.isError, selected_context.content[1].text)
+  local selected_file = vim.json.decode(selected_context.content[1].text)
+  assert(selected_file.file == directory .. '/selection test.txt' and selected_file.modified,
+    'agent did not receive the workspace editor file')
+  assert(selected_file.selection_active and selected_file.selection.text == 'two'
+    and selected_file.selection.mode == 'character',
+    'agent did not receive the current unsaved Visual selection')
+  for _, provider in ipairs { 'claude', 'codex' } do
+    local result = vim.system({ 'python3', vim.env.WORKSPACE_POC_TEST_SCRIPT, 'hook' }, {
+      text = true,
+      stdin = vim.json.encode { hook_event_name = 'UserPromptSubmit', prompt = 'private prompt text' },
+      env = {
+        NVIM_WORKSPACE_AGENT_STATE = root .. '/test-editor-context-state.json',
+        NVIM_WORKSPACE_AGENT_RUN_ID = 'editor-context-test',
+        NVIM_WORKSPACE_AGENT_PROVIDER = provider,
+        NVIM_WORKSPACE_EDITOR_COMMAND = vim.json.encode(editor_command(directory, id)),
+      },
+    }):wait(3500)
+    assert(result.code == 0, result.stderr)
+    local snapshot = vim.json.decode(result.stdout).hookSpecificOutput.additionalContext
+    assert(snapshot:find('selection test.txt', 1, true) and snapshot:find('"selection_active":true', 1, true),
+      provider .. ' prompt hook did not receive editor metadata')
+    assert(not snapshot:find('"text":', 1, true) and not snapshot:find('private prompt text', 1, true),
+      provider .. ' prompt hook copied prompt or selection text')
+  end
+  assert(child(first, "return vim.api.nvim_get_mode().mode") == 'v', 'context query left Visual mode')
+  local second_id = vim.fn.sha256(assert(vim.uv.fs_realpath(second))):sub(1, 12)
+  assert(context_call(directory, second_id).isError, 'context query read a different workspace socket')
+  child(first, [[vim.cmd('normal! ' .. string.char(27))]])
+  assert(not vim.json.decode(context_call(directory, id).content[1].text).selection,
+    'context query retained a stale selection')
+  child(first, ('vim.api.nvim_win_set_buf(0, %d)'):format(original_buf))
   click_sidebar('Editor', 'main')
   assert(active_window(id) == 'editor', 'editor row did not select the child editor')
   click_sidebar('fake: #' .. first_agent:sub(-4))
@@ -338,7 +414,9 @@ if stage == 'create' then
     end
     return nil
   end
-  assert(ghost_editor_visible(), 'editor window was not discovered')
+  assert(vim.wait(3000, function()
+    return ghost_editor_visible() and sidebar_contains(sidebar_buf, '× Editor disconnected')
+  end, 25), 'editor with a missing socket did not appear disconnected')
   local closed_editor = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
     'kill-window', '-t', ghost_session .. ':editor' }, { text = true }):wait()
   assert(closed_editor.code == 0, closed_editor.stderr)
@@ -362,7 +440,7 @@ if stage == 'create' then
   end
   assert(editor_key, 'editor shortcut is missing')
   editor_key()
-  assert(ghost_editor_visible(), 'editor shortcut did not recreate the editor window')
+  assert(vim.wait(3000, ghost_editor_visible, 25), 'editor shortcut did not recreate the editor window')
   local first_ghost_pid = child(ghost, 'return vim.fn.getpid()')
   closed_editor = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
     'kill-window', '-t', ghost_session .. ':editor' }, { text = true }):wait()
@@ -370,7 +448,7 @@ if stage == 'create' then
   assert(vim.wait(4500, function() return ghost_editor_visible() == false end, 100),
     'reopened editor row did not disappear after closing')
   click_sidebar(' ghost')
-  assert(ghost_editor_visible(), 'workspace click did not recreate its editor')
+  assert(vim.wait(3000, ghost_editor_visible, 25), 'workspace click did not recreate its editor')
   assert(child(ghost, 'return vim.fn.getpid()') ~= first_ghost_pid,
     'workspace click reused the closed editor process')
   add(first)
@@ -388,6 +466,9 @@ if stage == 'create' then
     'set-option', '-t', long_session, '@workspace_path', long_path }, { text = true }):wait()
   assert(long_metadata.code == 0, long_metadata.stderr)
   vim.cmd.WorkspacePocRefresh()
+  assert(vim.wait(3000, function()
+    return sidebar_contains(sidebar_buf, '    ○ workspace-')
+  end, 25), 'background workspace discovery did not finish')
   local workspace_scroll_line
   for index, line in ipairs(vim.api.nvim_buf_get_lines(sidebar_buf, 0, -1, false)) do
     if line:find('    ○ workspace-', 1, true) then
@@ -426,13 +507,6 @@ if stage == 'create' then
     }):wait(3000)
     assert(result.code == 0, result.stderr)
   end
-  local function sidebar_contains(needle)
-    local lines = vim.api.nvim_buf_get_lines(vim.api.nvim_win_get_buf(sidebar), 0, -1, false)
-    for _, line in ipairs(lines) do
-      if line:find(needle, 1, true) then return true end
-    end
-    return false
-  end
   local fake_label = '◆ fake: #' .. first_agent:sub(-4)
   emit('UserPromptSubmit')
   assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, fake_label, 'WorkspacePocWorking') end, 50),
@@ -441,7 +515,7 @@ if stage == 'create' then
   assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, fake_label, 'WorkspacePocAttention') end, 50),
     'parent missed permission event')
   manager.toggle_sidebar()
-  assert(vim.wait(1000, function() return sidebar_contains('›!') end, 50), 'rail missed attention event')
+  assert(vim.wait(1000, function() return sidebar_contains(sidebar_buf, '›!') end, 50), 'rail missed attention event')
   manager.toggle_sidebar()
   emit('PostToolUse')
   assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, fake_label, 'WorkspacePocWorking') end, 50),
@@ -456,6 +530,20 @@ if stage == 'create' then
   emit('SubagentStop', { agent_id = 'sub-abc123', agent_type = 'Explore' })
   assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, '◆ Explore #c123', 'WorkspacePocFinished') end, 50),
     'parent missed finished subagent')
+  click_sidebar('main', 'other project')
+  local session_before_view = attached_session()
+  local agent_window_before_view = active_window(id)
+  click_sidebar('◆ Review #sted')
+  local view = vim.api.nvim_get_current_win()
+  local view_buf = vim.api.nvim_win_get_buf(view)
+  assert(view ~= sidebar and view ~= viewport and vim.bo[view_buf].buftype == 'nofile',
+    'subagent click did not open its session view')
+  assert(vim.bo[view_buf].readonly and not vim.bo[view_buf].modifiable and not vim.bo[view_buf].swapfile,
+    'subagent session view accepts edits or has a swap file')
+  assert(sidebar_contains(view_buf, 'sub-nested'), 'subagent view did not identify the selected nested agent')
+  assert(attached_session() == session_before_view and active_window(id) == agent_window_before_view,
+    'subagent click changed the attached session or selected an agent terminal')
+  vim.api.nvim_win_close(view, true)
   emit('Stop')
   assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, fake_label, 'WorkspacePocFinished') end, 50),
     'parent missed done event')
@@ -480,23 +568,69 @@ if stage == 'create' then
   assert(child_job > 0, 'child agent runner failed to start')
   assert(vim.wait(2000, function() return sidebar_status(sidebar_buf, '◆ codex: #odex', 'WorkspacePocStarting') end, 50),
     'parent missed agent running inside child')
-  child(first, [[
+  local codex_launch = child(first, [[
     vim.opt.rtp:prepend(assert(vim.env.WORKSPACE_POC_TEST_CONFIG))
+    vim.api.nvim_set_current_dir(vim.env.WORKSPACE_POC_TEST_ROOT)
     package.loaded['snacks.terminal'] = {
       get = function() return nil end,
       open = function(command, opts)
         vim.g.test_codex_command = command
         vim.g.test_codex_env = opts.env
+        vim.g.test_codex_cwd = opts.cwd
         return {}
       end,
     }
     require('integrations.codex').setup()
     require('integrations.codex').focus()
+    vim.api.nvim_set_current_dir(vim.env.NVIM_WORKSPACE_PATH)
     assert(vim.g.test_codex_command[3] == 'run', 'child Codex did not use status recorder')
     assert(vim.g.test_codex_env.NVIM_WORKSPACE_AGENT_ORIGIN == 'child', 'child status origin is missing')
     package.loaded['integrations.codex'] = { focus = function() vim.g.test_agent_focused = true end }
-    return true
+    return { command = vim.g.test_codex_command, env = vim.g.test_codex_env, cwd = vim.g.test_codex_cwd }
   ]])
+  local codex_editor_command = vim.json.decode(codex_launch.env.NVIM_WORKSPACE_EDITOR_COMMAND)
+  assert(codex_launch.cwd == directory and vim.deep_equal(codex_editor_command, editor_command(directory, id)),
+    'child Codex did not address its workspace after changing directories')
+  for _, setting in ipairs {
+    'command=' .. vim.json.encode(codex_editor_command[1]),
+    'args=' .. vim.json.encode(vim.list_slice(codex_editor_command, 2)),
+  } do
+    assert(vim.tbl_contains(codex_launch.command, 'mcp_servers.workspace_editor.' .. setting),
+      'child Codex did not configure workspace_editor MCP')
+  end
+  local terminal_fixture = child(first, [[
+    local origin = vim.api.nvim_get_current_win()
+    vim.cmd('new older.txt')
+    vim.cmd('new recent.txt')
+    vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'old', 'unsaved text here' })
+    vim.api.nvim_win_set_cursor(0, { 2, 8 })
+    vim.cmd('normal! v3l')
+    vim.cmd('normal! ' .. string.char(27))
+    vim.cmd('new')
+    vim.cmd('botright new')
+    assert(vim.fn.jobstart({ 'sh', '-c', 'sleep 15' }, { term = true }) > 0)
+    return { origin = origin, terminal = vim.api.nvim_get_current_buf() }
+  ]])
+  local terminal_context = context_request(codex_editor_command)
+  assert(not terminal_context.isError, terminal_context.content[1].text)
+  local last_file = vim.json.decode(terminal_context.content[1].text)
+  assert(last_file.file == directory .. '/recent.txt' and last_file.line == 2 and last_file.column == 12
+    and last_file.modified and last_file.selection_active == false and not last_file.selection,
+    'child Codex did not receive the most recent file cursor without a stale selection')
+  local prompt_result = vim.system({ 'python3', vim.env.WORKSPACE_POC_TEST_SCRIPT, 'hook' }, {
+    text = true,
+    stdin = vim.json.encode { hook_event_name = 'UserPromptSubmit', prompt = 'private child prompt' },
+    env = vim.tbl_extend('force', codex_launch.env, {
+      NVIM_WORKSPACE_AGENT_STATE = root .. '/child-editor-context-state.json',
+    }),
+  }):wait(3500)
+  assert(prompt_result.code == 0, prompt_result.stderr)
+  local child_snapshot = vim.json.decode(prompt_result.stdout).hookSpecificOutput.additionalContext
+  assert(child_snapshot:find('recent.txt', 1, true) and child_snapshot:find('"selection_active":false', 1, true),
+    'child Codex prompt hook did not receive editor metadata from terminal focus')
+  assert(child(first, 'return vim.api.nvim_get_current_buf()') == terminal_fixture.terminal,
+    'editor context changed the focused terminal')
+  child(first, ('vim.api.nvim_set_current_win(%d); vim.cmd("only!")'):format(terminal_fixture.origin))
   agent_manager.attach(agent_item, 'codex')
   assert(vim.wait(2000, function()
     return child(first, 'return vim.g.test_agent_focused == true')
@@ -511,16 +645,78 @@ if stage == 'create' then
   vim.fn.getcmdtype = function() return ':' end
   vim.fn.getcmdline = function() return 'lua vim.g.workspace_poc_forwarded = true' end
   assert(command_map() == '<CR>', 'ordinary parent command was intercepted')
-  vim.fn.getcmdline = function() return ':lua vim.g.workspace_poc_forwarded = true' end
+  vim.fn.getcmdline = function() return [[:lua vim.g.workspace_poc_forwarded = "child's command"]] end
   assert(command_map() == '<C-c>', '::command did not route to the child')
   vim.fn.getcmdtype = function() return '/' end
   assert(command_map() == '<CR>', 'search command line was intercepted')
   vim.fn.getcmdtype, vim.fn.getcmdline = original_type, original_line
   assert(vim.wait(2000, function()
-    return child(other, 'return vim.g.workspace_poc_forwarded == true')
+    return child(other, [[return vim.g.workspace_poc_forwarded == "child's command"]])
   end, 50), '::command did not execute in the active child')
   assert(child(first, 'return vim.g.workspace_poc_forwarded == nil') and
     vim.g.workspace_poc_forwarded == nil, '::command leaked into another editor')
+  local other_pid = inspect(other).pid
+  assert(vim.uv.kill(other_pid, 'sigstop') == 0, 'could not pause the active child')
+  local notify = vim.notify
+  local query_timed_out = false
+  vim.notify = function(message, ...)
+    if message == 'Child RPC timed out' then query_timed_out = true end
+    return notify(message, ...)
+  end
+  local paused_ok, paused_err = xpcall(function()
+    local ui_ran = false
+    vim.defer_fn(function() ui_ran = true end, 30)
+    vim.cmd.WorkspacePocRefresh()
+    vim.cmd.WorkspacePocStatus()
+    assert(vim.wait(500, function() return ui_ran end, 10) and not query_timed_out,
+      'the parent event loop stalled during the child status request')
+    assert(vim.wait(3000, function() return query_timed_out end, 25), 'child status request did not time out')
+    assert(vim.wait(5000, function() return sidebar_contains(sidebar_buf, '× Editor disconnected') end, 50),
+      'sidebar did not mark the paused editor disconnected')
+  end, debug.traceback)
+  vim.notify = notify
+  assert(vim.uv.kill(other_pid, 'sigcont') == 0, 'could not resume the active child')
+  assert(paused_ok, paused_err)
+  assert(vim.wait(5000, function() return not sidebar_contains(sidebar_buf, '× Editor disconnected') end, 50),
+    'sidebar did not recover after the active child resumed')
+  assert(inspect(other).pid == other_pid, 'health checks restarted the child')
+  local status_message
+  vim.notify = function(message, ...)
+    if message:find('pid = ' .. other_pid, 1, true) then status_message = message end
+    return notify(message, ...)
+  end
+  vim.cmd.WorkspacePocStatus()
+  local status_received = vim.wait(3000, function() return status_message ~= nil end, 25)
+  vim.notify = notify
+  assert(status_received, 'status query did not recover after the active child resumed')
+  local first_socket = root .. '/sockets/' .. id .. '.sock'
+  local other_socket = root .. '/sockets/' .. other_id .. '.sock'
+  local parked_socket = other_socket .. '.parked'
+  assert(vim.uv.fs_rename(other_socket, parked_socket))
+  local mismatches = 0
+  vim.notify = function(message, ...)
+    if message == 'Child RPC socket belongs to a different editor' then
+      mismatches = mismatches + 1
+      return
+    end
+    return notify(message, ...)
+  end
+  local mismap_ok, mismap_error = xpcall(function()
+    assert(vim.uv.fs_symlink(first_socket, other_socket))
+    vim.cmd.WorkspacePocStatus()
+    vim.fn.getcmdtype = function() return ':' end
+    vim.fn.getcmdline = function() return ':lua vim.g.workspace_poc_wrong_editor = true' end
+    assert(command_map() == '<C-c>', 'mismapped child command was not routed')
+    vim.fn.getcmdtype, vim.fn.getcmdline = original_type, original_line
+    assert(vim.wait(3000, function() return mismatches == 2 end, 25),
+      'status or command accepted a socket from a different workspace')
+    assert(child(first, 'return vim.g.workspace_poc_wrong_editor == nil'), 'command reached the wrong editor')
+  end, debug.traceback)
+  vim.notify = notify
+  vim.fn.getcmdtype, vim.fn.getcmdline = original_type, original_line
+  if vim.uv.fs_lstat(other_socket) then assert(vim.uv.fs_unlink(other_socket)) end
+  assert(vim.uv.fs_rename(parked_socket, other_socket))
+  assert(mismap_ok, mismap_error)
   local terminal_colon, literal_colon
   for _, mapping in ipairs(vim.api.nvim_buf_get_keymap(vim.api.nvim_win_get_buf(viewport), 't')) do
     if mapping.lhs == ':' then terminal_colon = mapping.callback end
@@ -538,7 +734,8 @@ else
     end
   end
   assert(sidebar, 'reopened parent lost sidebar')
-  assert(sidebar_status(sidebar, '◆ fake: #', 'WorkspacePocFinished'), 'reopened parent lost agent status')
+  assert(vim.wait(3000, function() return sidebar_status(sidebar, '◆ fake: #', 'WorkspacePocFinished') end, 25),
+    'reopened parent lost agent status')
   assert(sidebar_status(sidebar, '◆ Explore #c123', 'WorkspacePocFinished'),
     'reopened parent lost subagent')
   assert(sidebar_status(sidebar, '◆ Review #sted', 'WorkspacePocFinished'),

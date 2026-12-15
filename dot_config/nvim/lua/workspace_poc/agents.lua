@@ -2,8 +2,13 @@
 local M = {}
 
 local uv = vim.uv
+local titles = require('workspace_poc.agent_titles')
+local ancestry = require('workspace_poc.agent_ancestry')
+local eval_child
+local tmux_socket_name
 local providers = {}
 local tmux
+local start_guard
 local state_dir
 local watcher
 local poller
@@ -84,8 +89,8 @@ function M.available()
   return names
 end
 
-function M.list(item)
-  local names = windows(item)
+function M.list(item, names)
+  names = names or windows(item)
   local known = {}
   local scan = uv.fs_scandir(state_dir)
   if scan then
@@ -107,18 +112,23 @@ function M.list(item)
       local status = state.status or 'starting'
       local children = {}
       for id, child in pairs(state.subagents or {}) do
-        children[#children + 1] = {
-          id = id,
-          label = child.type or 'subagent',
-          status = status == 'disconnected' and child.status == 'working' and 'disconnected'
-            or child.status or 'unknown',
-          parent_id = child.parent_id,
-        }
+        if provider ~= 'opencode' or ancestry.reaches_root(state, id) then
+          children[#children + 1] = {
+            id = id,
+            label = child.type or 'subagent',
+            status = status == 'disconnected' and child.status == 'working' and 'disconnected'
+              or child.status or 'unknown',
+            parent_id = child.parent_id,
+            transcript_path = child.transcript_path,
+          }
+        end
       end
       table.sort(children, function(a, b) return a.id < b.id end)
       result[#result + 1] = {
         id = agent_id,
-        name = state.name,
+        name = titles.get(provider, state) or state.name,
+        session_id = state.session_id,
+        transcript_path = state.transcript_path,
         provider = provider,
         status = status,
         running = running,
@@ -152,12 +162,20 @@ function M.attach(item, agent_id)
   local provider = assert(state.provider, 'child agent provider is missing')
   M.editor(item)
   local socket = item.socket or vim.fs.joinpath(vim.fs.dirname(state_dir), item.id .. '.sock')
-  local channel = assert(vim.fn.sockconnect('pipe', socket, { rpc = true }), 'child RPC unavailable')
-  assert(channel > 0, 'child RPC unavailable')
-  local ok, err = pcall(vim.rpcrequest, channel, 'nvim_exec_lua',
-    'vim.schedule(function() require("integrations.' .. provider .. '").focus() end)', {})
-  vim.fn.chanclose(channel)
-  assert(ok, err)
+  eval_child(vim.tbl_extend('force', item, { socket = socket }), [[vim.schedule_wrap(function(provider)
+    require("integrations." .. provider).focus()
+  end)(_A) or 1]], provider, function(result)
+    if result.status ~= 'ok' then
+      vim.notify('Child agent RPC ' .. result.status .. ': ' .. agent_id, vim.log.levels.ERROR)
+    end
+  end)
+end
+
+function M.view(item, agent_id, child_id)
+  assert(type(agent_id) == 'string' and agent_id:match('^[%w_-]+$'), 'invalid agent ID')
+  local state = read_state(state_path(item, agent_id))
+  if not state then return vim.notify('Agent metadata is no longer available', vim.log.levels.WARN) end
+  return require('workspace_poc.agent_view').open(item, state, child_id)
 end
 
 function M.editor(item)
@@ -165,7 +183,7 @@ function M.editor(item)
   assert(result.code == 0, result.stderr)
 end
 
-function M.start(item, name, session_name)
+local function start(item, name, session_name)
   local provider = assert(providers[name], 'unknown agent provider: ' .. name)
   local label = session_name and vim.trim(session_name) or nil
   if label then
@@ -180,7 +198,15 @@ function M.start(item, name, session_name)
   assert(not windows(item)[window], 'agent name is already in use: ' .. (label or agent_id))
   local path = state_path(item, agent_id)
   assert(not uv.fs_stat(path), 'agent ID collision: ' .. agent_id)
-  local context = { workspace = item, python = python, script = script }
+  local context = {
+    workspace = item,
+    python = python,
+    script = script,
+    editor_mcp = {
+      vim.v.progpath, '--clean', '-l', vim.fs.joinpath(config_dir, 'scripts/workspace-context-mcp.lua'),
+      tmux_socket_name, item.path, item.socket or vim.fs.joinpath(vim.fs.dirname(state_dir), item.id .. '.sock'),
+    },
+  }
   local agent_command = provider.command(context)
   assert(type(agent_command) == 'table' and #agent_command > 0, 'provider returned no command')
   local extra_env = provider.env and provider.env(context) or {}
@@ -192,6 +218,7 @@ function M.start(item, name, session_name)
     'NVIM_WORKSPACE_AGENT_PROVIDER=' .. name,
     'NVIM_WORKSPACE_AGENT_ID=' .. agent_id,
     'NVIM_WORKSPACE_AGENT_WINDOW=' .. window,
+    'NVIM_WORKSPACE_EDITOR_COMMAND=' .. vim.json.encode(context.editor_mcp),
   }
   if label then command[#command + 1] = 'NVIM_WORKSPACE_AGENT_NAME=' .. label end
   for key, value in pairs(extra_env) do
@@ -213,8 +240,15 @@ function M.start(item, name, session_name)
   return agent_id
 end
 
+function M.start(item, name, session_name)
+  return start_guard(item, function() return start(item, name, session_name) end)
+end
+
 function M.setup(opts)
   tmux = assert(opts.tmux)
+  tmux_socket_name = assert(opts.tmux_socket_name)
+  eval_child = opts.eval_child
+  start_guard = assert(opts.start_guard)
   state_dir = vim.fs.joinpath(assert(opts.socket_dir), 'agents')
   if not uv.fs_stat(state_dir) then assert(uv.fs_mkdir(state_dir, 448), 'cannot create agent state directory') end
   local stat = assert(uv.fs_stat(state_dir))
@@ -238,7 +272,7 @@ function M.setup(opts)
   poller = uv.new_timer()
   poller:start(2000, 2000, function()
     local current = version()
-    if current ~= last_version then
+    if current ~= last_version or titles.changed() then
       last_version = current
       notify_change()
     end
