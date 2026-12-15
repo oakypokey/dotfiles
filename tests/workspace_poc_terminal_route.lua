@@ -19,6 +19,7 @@ tmux_ok { 'new-session', '-d', '-s', item.name, '-n', 'agent-codex', '-c', item.
 tmux_ok { 'set-option', '-t', target, '@workspace_path', item.path }
 tmux_ok { 'set-option', '-w', '-t', target, '@workspace_agent_id', 'codex-ab12' }
 local window = tmux_ok { 'display-message', '-p', '-t', target, '#{window_id}' }
+local agent_pane = tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' }
 local initial_width = assert(tonumber(tmux_ok { 'display-message', '-p', '-t', target, '#{pane_width}' }))
 
 local function panes()
@@ -37,17 +38,35 @@ local split_path = tmux_ok { 'display-message', '-p', '-t', target .. window, '#
 assert(split_path == item.path, 'the new terminal inherited the caller directory: ' .. split_path)
 local widths = tmux_ok { 'list-panes', '-t', target .. window, '-F', '#{pane_width}' }
 assert(assert(tonumber(widths:match('^%d+'))) < initial_width, 'vertical route did not create side-by-side panes')
+local split_pane = tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' }
+assert(split_pane ~= agent_pane, 'new terminal was not selected')
+assert(route.navigate(tmux, item, 'left'), 'could not navigate to the agent pane')
+assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' } == agent_pane,
+  'left navigation did not focus the agent')
+local handled, warning = route.close(tmux, item, 'q')
+assert(handled and warning and panes() == 2, '::q on the agent should not close the editor or agent')
+assert(route.navigate(tmux, item, 'right'), 'could not navigate back to the terminal')
+assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' } == split_pane,
+  'right navigation did not focus the terminal')
+assert(route.close(tmux, item, 'q') and panes() == 1, '::q did not close the active terminal pane')
+assert(tmux_ok { 'display-message', '-p', '-t', target .. window, '#{pane_id}' } == agent_pane,
+  'closing the terminal also closed the agent')
+assert(route.route(tmux, item, 'vsplit|term') and panes() == 2)
 assert(route.route(tmux, item, 'split | terminal') and panes() == 3, 'horizontal route did not split the agent window')
 
 local linked_session = 'ws-linked'
 tmux_ok { 'new-session', '-d', '-s', linked_session, '-n', 'editor' }
 tmux_ok { 'link-window', '-s', target .. window, '-t', '=' .. linked_session .. ':' }
 assert(not route.route(tmux, item, 'split|term'), 'a shared agent window was treated as belonging to one workspace')
+local linked_handled, linked_warning = route.close(tmux, item, 'q')
+assert(linked_handled and linked_warning, '::q in a linked agent window fell through to the editor')
 assert(panes() == 3, 'routing into a shared window split it')
 tmux_ok { 'kill-session', '-t', '=' .. linked_session }
 
 tmux_ok { 'new-window', '-t', target, '-n', 'editor' }
 assert(not route.route(tmux, item, 'vsplit|term'), 'the editor window was treated as an agent window')
+assert(not route.close(tmux, item, 'q'), '::q from the editor was treated as an agent pane close')
+assert(not route.navigate(tmux, item, 'left'), 'editor window was treated as an agent pane')
 assert(panes() == 3, 'routing from the editor changed the agent window')
 
 for _, command in ipairs { 'vsplit', 'split', 'vsplit|term extra', 'write', 'split|term | write' } do

@@ -65,6 +65,10 @@ if stage == 'create' then
   assert(vim.api.nvim_win_get_position(viewport_win)[2] > 0, 'viewport is not on the right')
   assert(vim.api.nvim_win_get_width(sidebar) == 28, 'sidebar width is wrong')
   add(first)
+  local managed_mouse = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'show-options', '-gqv', 'mouse' }, { text = true }):wait(3000)
+  assert(managed_mouse.code == 0 and vim.trim(managed_mouse.stdout) == 'on',
+    'managed tmux server did not enable pane selection by mouse')
   local one = child(first, [[
     vim.cmd.enew()
     vim.api.nvim_buf_set_lines(0, 0, -1, false, { 'unsaved work survives' })

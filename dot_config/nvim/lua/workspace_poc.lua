@@ -493,6 +493,9 @@ local function switch(item, target)
   end
   detach_viewport()
   active_item = item
+  -- Only the dedicated managed tmux server receives this option.
+  local mouse = tmux({ 'set-option', '-g', 'mouse', 'on' })
+  assert(mouse.code == 0, mouse.stderr)
   vim.api.nvim_set_current_win(viewport_win)
   viewport_buf = vim.api.nvim_create_buf(false, false)
   vim.api.nvim_win_set_buf(viewport_win, viewport_buf)
@@ -530,6 +533,13 @@ local function switch(item, target)
     end
   end, { buffer = viewport_buf, desc = 'Open parent command line' })
   vim.keymap.set('t', '<C-g>:', ':', { buffer = viewport_buf, desc = 'Send literal colon to child' })
+  for key, direction in pairs({ h = 'left', j = 'down', k = 'up', l = 'right' }) do
+    vim.keymap.set('t', '<C-g>' .. key, function()
+      local ok, result = pcall(terminal_route.navigate, tmux, item, direction)
+      if not ok then vim.notify(result, vim.log.levels.ERROR)
+      elseif not result and viewport_job then vim.api.nvim_chan_send(viewport_job, '\007' .. key) end
+    end, { buffer = viewport_buf, desc = 'Focus ' .. direction .. ' agent pane' })
+  end
   focus_viewport()
   runtime.request()
   refresh()
@@ -719,6 +729,12 @@ local function send_child_command(command)
   local routed, route_result = pcall(terminal_route.route, tmux, item, command)
   if not routed then return vim.notify('Could not create agent terminal split: ' .. tostring(route_result), vim.log.levels.ERROR) end
   if route_result then return focus_viewport() end
+  local closed, handled, close_message = pcall(terminal_route.close, tmux, item, command)
+  if not closed then return vim.notify('Could not close agent terminal: ' .. tostring(handled), vim.log.levels.ERROR) end
+  if handled then
+    if close_message then vim.notify(close_message, vim.log.levels.WARN) end
+    return focus_viewport()
+  end
   local selected, select_err = pcall(ensure_editor, item)
   if not selected then return vim.notify(select_err, vim.log.levels.ERROR) end
   send_child(item, [[vim.schedule_wrap(function(command)

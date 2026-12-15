@@ -5,7 +5,7 @@
 - Neovim 0.12.2 and tmux 3.6b are installed locally. The config uses native `vim.pack` through zpack, native LSP, Snacks, Overseer, Neotest, DAP, Gitsigns, and Lazygit.
 - Claude Code and OpenCode are lazy integrations selected by `plugins.integrations.ai_switch`. Claude currently uses a Snacks terminal. This setup belongs in a child, not the parent.
 - WezTerm uses `Ctrl-Shift-w` as its leader and `Ctrl-Shift-h/j/k/l` for pane movement. Neovim already maps `<Esc><Esc>` in terminal mode. The proof of concept uses `<C-g><C-g>` to focus the parent sidebar.
-- No tmux configuration is tracked in this repository. The proof of concept uses a separate tmux server socket and changes no ordinary tmux sessions.
+- The chezmoi-managed `~/.tmux.conf` enables focus events. The proof of concept uses a separate tmux server socket and changes no ordinary tmux sessions.
 
 ## Feasibility and observed results
 
@@ -37,6 +37,8 @@ The parent keeps a 28-column sidebar on the left and the child viewport on the r
 The sidebar uses a compact key legend, theme-linked highlights, a visible cursor row, and project/workspace/agent counts. Long workspace and agent names scroll within their rows. Agent states use the existing Neovim diagnostic colours, so the parent does not need a theme plugin.
 
 In the child viewport, `:` opens the parent's normal Ex command line. In the parent, type `::` followed by a command and press Enter (for example, `::write`) to run it in the active child Neovim; the child's editor tmux window becomes visible. Other parent commands and searches behave normally. `::vsplit|term` and `::split|term` open a tmux terminal pane in the active agent window when an agent is selected. The routing checks the session's actual active window and targets its fixed tmux window ID, leaving the child editor process untouched. To type a literal colon in the child editor or agent terminal, press `<C-g>:`. This escape is needed in child insert mode too, because the parent terminal receives keys before the child does.
+
+In an agent view, click a tmux pane or press `<C-g>h/j/k/l` in the viewport to move between the agent and terminal splits. `::q` closes the focused terminal split; when the agent pane is focused it leaves the agent running. Mouse pane selection is enabled only on the dedicated managed tmux server.
 
 In a child or standalone Neovim, `<Space>tad`, `<Space>tao`, and `<Space>tac` select Claude, OpenCode, and Codex. The agent group appears under `<Space>ta` in WhichKey. Selecting Codex maps `<C-.>` to its Snacks terminal on the right. Switching integrations changes the active Neovim keymaps without stopping an agent that is already running. Codex launched inside a managed child reports to the same parent sidebar as a tmux agent; clicking its agent row focuses that child terminal.
 
