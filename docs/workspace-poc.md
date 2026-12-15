@@ -5,7 +5,7 @@
 - Neovim 0.12.2 and tmux 3.6b are installed locally. The config uses native `vim.pack` through zpack, native LSP, Snacks, Overseer, Neotest, DAP, Gitsigns, and Lazygit.
 - Claude Code and OpenCode are lazy integrations selected by `plugins.integrations.ai_switch`. Claude currently uses a Snacks terminal. This setup belongs in a child, not the parent.
 - WezTerm uses `Ctrl-Shift-w` as its leader and `Ctrl-Shift-h/j/k/l` for pane movement. Neovim already maps `<Esc><Esc>` in terminal mode. The proof of concept uses `<C-g><C-g>` to focus the parent sidebar.
-- No tmux configuration is tracked in this repository. The proof of concept uses a separate tmux server socket and changes no ordinary tmux sessions.
+- The chezmoi-managed `~/.tmux.conf` enables focus events. The proof of concept uses a separate tmux server socket and changes no ordinary tmux sessions.
 
 ## Feasibility and observed results
 
