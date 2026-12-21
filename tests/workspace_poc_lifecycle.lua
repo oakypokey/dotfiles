@@ -127,6 +127,15 @@ local agent_ok, agent_error = pcall(manager.stop_workspace, first)
 assert(not agent_ok and agent_error:find('Close agent windows', 1, true), 'stop accepted an active tmux agent')
 assert(tmux('kill-window', '-t', session .. ':agent-test').code == 0)
 
+local separate_agent = agents.start({ id = id, path = first, name = session, socket = socket },
+  'lifecycle-race-test', 'separate')
+local separate_session = 'wa-' .. id .. '-' .. separate_agent
+assert(tmux('rename-window', '-t', separate_session .. ':', 'renamed-agent').code == 0)
+agent_ok, agent_error = pcall(manager.stop_workspace, first)
+assert(not agent_ok and agent_error:find('Stop active agents', 1, true),
+  'stop accepted a live agent in its own tmux session after window rename')
+assert(tmux('kill-session', '-t', separate_session).code == 0)
+
 local terminal = child([[
   vim.cmd.enew()
   return vim.fn.jobstart({ 'sleep', '30' }, { term = true })

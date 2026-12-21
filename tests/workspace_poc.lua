@@ -178,6 +178,13 @@ if stage == 'create' then
   assert(first_agent ~= second_agent, 'agent sessions share an ID')
   assert(vim.wait(2000, function() return #agent_manager.list(agent_item) == 2 end, 25),
     'multiple agents of one provider were not listed')
+  manager.register_agent_provider('fast-exit', { command = function() return { '/usr/bin/true' } end })
+  local fast_id = agent_manager.start(agent_item, 'fast-exit', 'fast')
+  assert(vim.wait(3000, function()
+    local result = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+      'list-sessions', '-F', '#{session_name}' }, { text = true }):wait()
+    return result.code == 0 and not result.stdout:find('wa-' .. id .. '-' .. fast_id, 1, true)
+  end, 25), 'quickly exiting agent left its own session running')
   local other_id = vim.fn.sha256(assert(vim.uv.fs_realpath(other))):sub(1, 12)
   local function active_window(workspace_id)
     local result = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
@@ -225,9 +232,15 @@ if stage == 'create' then
   assert(attached_session() == 'ws-' .. other_id,
     'workspace click did not attach the correct project')
   click_sidebar('fake: #' .. first_agent:sub(-4))
-  assert(active_window(id) == 'agent-' .. first_agent, 'agent click did not select its window')
-  assert(attached_session() == 'ws-' .. id,
-    'agent click did not attach its workspace')
+  assert(attached_session() == 'wa-' .. id .. '-' .. first_agent,
+    'agent click did not attach its dedicated tmux session')
+  assert(active_window(id) == 'editor', 'agent click changed the workspace editor window')
+  click_sidebar('fake: #' .. second_agent:sub(-4))
+  assert(attached_session() == 'wa-' .. id .. '-' .. second_agent,
+    'switching agents did not attach the second dedicated session')
+  click_sidebar('fake: #' .. first_agent:sub(-4))
+  assert(attached_session() == 'wa-' .. id .. '-' .. first_agent,
+    'switching back did not reattach the first agent session')
   local original_buf = child(first, [[
     local original = vim.api.nvim_get_current_buf()
     local buffer = vim.api.nvim_create_buf(true, false)
@@ -289,8 +302,56 @@ if stage == 'create' then
   assert(not vim.json.decode(context_call(directory, id).content[1].text).selection,
     'context query retained a stale selection')
   child(first, ('vim.api.nvim_win_set_buf(0, %d)'):format(original_buf))
+  local agent_command_map
+  for _, mapping in ipairs(vim.api.nvim_get_keymap('c')) do
+    if mapping.lhs == '<CR>' then agent_command_map = mapping.callback; break end
+  end
+  assert(agent_command_map, 'parent command mapping is missing')
+  local previous_type, previous_line = vim.fn.getcmdtype, vim.fn.getcmdline
+  vim.fn.getcmdtype = function() return ':' end
+  vim.fn.getcmdline = function() return ':lua vim.g.agent_editor_command_visible = true' end
+  assert(agent_command_map() == '<C-c>', 'agent-view editor command was not routed')
+  vim.fn.getcmdtype, vim.fn.getcmdline = previous_type, previous_line
+  assert(vim.wait(3000, function()
+    return attached_session() == 'ws-' .. id and child(first, 'return vim.g.agent_editor_command_visible == true')
+  end, 25), 'editor command from agent view executed offscreen')
   click_sidebar('Editor', 'main')
   assert(active_window(id) == 'editor', 'editor row did not select the child editor')
+  local spare = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'new-window', '-d', '-t', agent_item.name, '-n', 'terminal-holding', '-c', first, 'sleep 30' },
+    { text = true }):wait()
+  assert(spare.code == 0, spare.stderr)
+  local spare_id = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'display-message', '-p', '-t', agent_item.name .. ':terminal-holding', '#{window_id}' },
+    { text = true }):wait()
+  assert(spare_id.code == 0, spare_id.stderr)
+  local terminal_name = 'terminal-' .. vim.trim(spare_id.stdout):sub(2)
+  local renamed = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+    'rename-window', '-t', agent_item.name .. ':terminal-holding', terminal_name },
+    { text = true }):wait()
+  assert(renamed.code == 0, renamed.stderr)
+  vim.cmd.WorkspacePocRefresh()
+  assert(vim.wait(3000, function() return sidebar_contains(sidebar_buf, 'Terminal ' .. terminal_name:match('%d+$')) end, 25),
+    'surviving terminal did not appear in the sidebar')
+  click_sidebar('Terminal ' .. terminal_name:match('%d+$'))
+  assert(active_window(id) == terminal_name, 'terminal row did not select the surviving pane')
+  local close_map
+  for _, mapping in ipairs(vim.api.nvim_get_keymap('c')) do
+    if mapping.lhs == '<CR>' then close_map = mapping.callback; break end
+  end
+  assert(close_map, 'parent child-command mapping is missing')
+  local previous_type, previous_line = vim.fn.getcmdtype, vim.fn.getcmdline
+  vim.fn.getcmdtype = function() return ':' end
+  vim.fn.getcmdline = function() return ':q' end
+  assert(close_map() == '<C-c>', '::q was not routed by the parent')
+  vim.fn.getcmdtype, vim.fn.getcmdline = previous_type, previous_line
+  assert(vim.wait(3000, function()
+    local windows = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
+      'list-windows', '-t', agent_item.name, '-F', '#{window_name}' }, { text = true }):wait()
+    return windows.code == 0 and not windows.stdout:find(terminal_name, 1, true)
+  end, 25), '::q did not close the selected terminal view')
+  assert(inspect(first).pid == one, '::q on a terminal closed the child editor')
+  click_sidebar('Editor', 'main')
   click_sidebar('fake: #' .. first_agent:sub(-4))
   click_sidebar('main')
   assert(active_window(id) == 'editor', 'workspace row did not return to editor')
@@ -338,7 +399,7 @@ if stage == 'create' then
     return false
   end, 25), 'named agent row is missing')
   local named_window = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
-    'list-windows', '-t', agent_item.name, '-F', '#{window_name}' }, { text = true }):wait()
+    'list-windows', '-t', 'wa-' .. id .. '-' .. named_id, '-F', '#{window_name}' }, { text = true }):wait()
   assert(named_window.stdout:find('agent-review-session', 1, true), 'tmux agent window did not use its name')
   local long_name = 'workspace name longer than the sidebar'
   local long_id = agent_manager.start(agent_item, 'fake', long_name)
@@ -360,14 +421,14 @@ if stage == 'create' then
   assert(sidebar_status(sidebar_buf, '◆ fake: ', 'WorkspacePocStarting'),
     'scrolling removed the agent status colour')
   local removed_long = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
-    'kill-window', '-t', agent_item.name .. ':agent-workspace-name-longer-than-the-sidebar' },
+    'kill-session', '-t', 'wa-' .. id .. '-' .. long_id },
     { text = true }):wait()
   assert(removed_long.code == 0, removed_long.stderr)
   assert(long_id, 'long agent failed to start')
   assert(not pcall(agent_manager.start, agent_item, 'fake', 'review session'), 'duplicate agent name was accepted')
   local named_state = root .. '/sockets/agents/' .. id .. '--' .. named_id .. '.json'
   local removed = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
-    'kill-window', '-t', agent_item.name .. ':agent-review-session' }, { text = true }):wait()
+    'kill-session', '-t', 'wa-' .. id .. '-' .. named_id }, { text = true }):wait()
   assert(removed.code == 0, removed.stderr)
   assert(vim.uv.fs_stat(named_state), 'named agent state was unexpectedly deleted')
   assert(vim.wait(4500, function()
@@ -392,7 +453,7 @@ if stage == 'create' then
     'agent names that map to the same tmux window were accepted')
   assert(not pcall(agent_manager.start, agent_item, 'fake', 'bad;name'), 'unsafe agent name was accepted')
   removed = vim.system({ 'tmux', '-L', vim.env.NVIM_WORKSPACE_TMUX_SOCKET,
-    'kill-window', '-t', agent_item.name .. ':agent-review-session' }, { text = true }):wait()
+    'kill-session', '-t', 'wa-' .. id .. '-' .. reused_id }, { text = true }):wait()
   assert(removed.code == 0, removed.stderr)
   vim.cmd.WorkspacePocRefresh()
   local ghost = root .. '/ghost'

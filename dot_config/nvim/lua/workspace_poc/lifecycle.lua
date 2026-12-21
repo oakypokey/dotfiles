@@ -49,7 +49,7 @@ end
 
 function M.assert_inactive(tmux, item)
   assert(not M.session(tmux, item), 'Stop the workspace first')
-  assert(#agents.list(item, { editor = true }) == 0, 'Stop active child agents first')
+  assert(#agents.list(item) == 0, 'Stop active agents first')
   local socket = uv.fs_lstat(item.socket)
   if not socket then return end
   assert(socket.type == 'socket', 'Child RPC path is not a socket: ' .. item.socket)
@@ -84,7 +84,7 @@ local function single_editor(tmux, session, item)
 end
 
 local function assert_no_agents(item)
-  assert(#agents.list(item, { editor = true }) == 0, 'Stop active child agents before stopping the workspace')
+  assert(#agents.list(item) == 0, 'Stop active agents before stopping the workspace')
 end
 
 function M.stop(tmux, socket_name, store, item, callback)

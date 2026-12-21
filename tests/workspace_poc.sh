@@ -58,9 +58,11 @@ for stage in create reopen; do
     "+luafile $repo_root/tests/run_nvim.lua"
 done
 
-session_count=$(tmux -L "$socket_name" list-sessions -F '#{session_name}' | wc -l | tr -d ' ')
-test "$session_count" -eq 5
-printf 'five child sessions survived both parent exits: ok\n'
+workspace_count=$(tmux -L "$socket_name" list-sessions -F '#{session_name}' | rg '^ws-' | wc -l | tr -d ' ')
+agent_count=$(tmux -L "$socket_name" list-sessions -F '#{session_name}' | rg '^wa-' | wc -l | tr -d ' ')
+test "$workspace_count" -eq 5
+test "$agent_count" -ge 2
+printf 'five child and %s agent sessions survived both parent exits: ok\n' "$agent_count"
 
 tmux -L "$socket_name" kill-server
 mkdir -m 700 "$test_root/lifecycle-sockets"

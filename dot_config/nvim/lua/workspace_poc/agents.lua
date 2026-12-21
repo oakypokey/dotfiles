@@ -32,16 +32,51 @@ local function state_path(item, agent_id)
   return vim.fs.joinpath(state_dir, item.id .. '--' .. agent_id .. '.json')
 end
 
+local function missing_server(result)
+  local message = result.stderr or ''
+  return message:find('no server running', 1, true)
+    or message:find('(No such file or directory)', 1, true)
+end
+
 local function windows(item)
-  local result = tmux { 'list-windows', '-t', item.name, '-F', '#{window_name}\t#{@workspace_agent_id}' }
+  local result = tmux { 'list-windows', '-a', '-F',
+    '#{session_name}\t#{window_name}\t#{@workspace_agent_id}\t#{@workspace_path}\t#{@workspace_id}' }
   local names = {}
-  if result.code == 0 then
-    for line in result.stdout:gmatch('[^\n]+') do
-      local name, id = line:match('^([^\t]+)\t(.*)$')
-      if name then names[name] = id ~= '' and id or true end
+  if result.code ~= 0 then
+    if missing_server(result) then return names end
+    error('Cannot verify agent windows: ' .. vim.trim(result.stderr or ''))
+  end
+  for line in result.stdout:gmatch('[^\n]+') do
+    local session, name, id, path, workspace_id = line:match('^([^\t]+)\t([^\t]+)\t([^\t]*)\t([^\t]*)\t(.*)$')
+    if name and (session == item.name or session:match('^wa%-') and workspace_id == item.id and id ~= '')
+      and (path == item.path or uv.fs_realpath(path) == item.path) then
+      names[name] = id ~= '' and id or true
     end
   end
   return names
+end
+
+local function agent_session_name(item, agent_id)
+  return 'wa-' .. item.id .. '-' .. agent_id
+end
+
+local function active_agent_sessions(item)
+  local result = tmux { 'list-sessions', '-F',
+    '#{session_name}\t#{@workspace_id}\t#{@workspace_agent_owner}\t#{@workspace_path}' }
+  local sessions = {}
+  if result.code ~= 0 then
+    if missing_server(result) then return sessions end
+    error('Cannot verify agent sessions: ' .. vim.trim(result.stderr or ''))
+  end
+  for line in (result.stdout or ''):gmatch('[^\n]+') do
+    local name, id, agent, path = line:match('^([^\t]+)\t([^\t]*)\t([^\t]*)\t(.*)$')
+    if id == item.id and agent and agent:match('^[%w_-]+$')
+      and name == agent_session_name(item, agent)
+      and (path == item.path or uv.fs_realpath(path) == item.path) then
+      sessions[agent] = name
+    end
+  end
+  return sessions
 end
 
 local function owns_window(names, window, agent_id)
@@ -55,6 +90,15 @@ local function read_state(path)
   return decoded and type(state) == 'table' and state or nil
 end
 
+local function reserved_windows(item)
+  local names = windows(item)
+  for agent_id in pairs(active_agent_sessions(item)) do
+    local state = read_state(state_path(item, agent_id))
+    if state and state.window then names[state.window] = agent_id end
+  end
+  return names
+end
+
 local function process_alive(state)
   return state.running and type(state.pid) == 'number' and uv.kill(state.pid, 0) == 0
 end
@@ -64,7 +108,7 @@ function M.has_editor(item)
 end
 
 function M.default_name(item, provider)
-  local names = windows(item)
+  local names = reserved_windows(item)
   local index = 1
   while names['agent-' .. provider .. '-' .. index] do index = index + 1 end
   return provider .. '-' .. index
@@ -90,8 +134,22 @@ function M.available()
 end
 
 function M.list(item, names)
-  names = names or windows(item)
+  local sessions
+  if names then
+    sessions = item.agent_sessions or {}
+  else
+    names = windows(item)
+    sessions = active_agent_sessions(item)
+  end
   local known = {}
+  local window_names = {}
+  for window, agent_id in pairs(names) do
+    if type(agent_id) == 'string' and agent_id:match('^[%w_-]+$') then
+      known[agent_id] = true
+      window_names[agent_id] = window
+    end
+  end
+  for agent_id in pairs(sessions) do known[agent_id] = true end
   local scan = uv.fs_scandir(state_dir)
   if scan then
     while true do
@@ -105,8 +163,8 @@ function M.list(item, names)
   for agent_id in pairs(known) do
     local state = read_state(state_path(item, agent_id)) or {}
     local provider = state.provider or agent_id:match('^(.-)%-%x%x%x%x%x%x%x%x$') or agent_id
-    local window = state.window or 'agent-' .. agent_id
-    local running = owns_window(names, window, agent_id)
+    local window = window_names[agent_id] or state.window or 'agent-' .. agent_id
+    local running = sessions[agent_id] ~= nil or owns_window(names, window, agent_id)
       or (state.origin == 'child' and names.editor and process_alive(state))
     if running then
       local status = state.status or 'starting'
@@ -152,11 +210,14 @@ end
 function M.attach(item, agent_id)
   assert(agent_id:match('^[%w_-]+$'), 'invalid agent ID')
   local state = read_state(state_path(item, agent_id)) or {}
+  local session = active_agent_sessions(item)[agent_id]
+  if state.tmux_session and session ~= state.tmux_session then session = nil end
+  if session then return session end
   local window = state.window or 'agent-' .. agent_id
   if owns_window(windows(item), window, agent_id) then
     local result = tmux { 'select-window', '-t', item.name .. ':' .. window }
     assert(result.code == 0, result.stderr)
-    return
+    return item.name
   end
   assert(state.origin == 'child' and process_alive(state), 'agent is not running: ' .. agent_id)
   local provider = assert(state.provider, 'child agent provider is missing')
@@ -169,6 +230,7 @@ function M.attach(item, agent_id)
       vim.notify('Child agent RPC ' .. result.status .. ': ' .. agent_id, vim.log.levels.ERROR)
     end
   end)
+  return item.name
 end
 
 function M.view(item, agent_id, child_id)
@@ -195,7 +257,8 @@ local function start(item, name, session_name)
   local run_id = vim.fn.sha256(item.id .. name .. tostring(uv.hrtime())):sub(1, 24)
   local agent_id = name .. '-' .. run_id:sub(1, 8)
   local window = label and ('agent-' .. label:lower():gsub('[ _]+', '-')) or ('agent-' .. agent_id)
-  assert(not windows(item)[window], 'agent name is already in use: ' .. (label or agent_id))
+  local agent_session = agent_session_name(item, agent_id)
+  assert(not reserved_windows(item)[window], 'agent name is already in use: ' .. (label or agent_id))
   local path = state_path(item, agent_id)
   assert(not uv.fs_stat(path), 'agent ID collision: ' .. agent_id)
   local context = {
@@ -218,6 +281,10 @@ local function start(item, name, session_name)
     'NVIM_WORKSPACE_AGENT_PROVIDER=' .. name,
     'NVIM_WORKSPACE_AGENT_ID=' .. agent_id,
     'NVIM_WORKSPACE_AGENT_WINDOW=' .. window,
+    'NVIM_WORKSPACE_AGENT_TMUX_SESSION=' .. agent_session,
+    'NVIM_WORKSPACE_TMUX_SOCKET=' .. tmux_socket_name,
+    'NVIM_WORKSPACE_PATH=' .. item.path,
+    'NVIM_WORKSPACE_ID=' .. item.id,
     'NVIM_WORKSPACE_EDITOR_COMMAND=' .. vim.json.encode(context.editor_mcp),
   }
   if label then command[#command + 1] = 'NVIM_WORKSPACE_AGENT_NAME=' .. label end
@@ -230,13 +297,33 @@ local function start(item, name, session_name)
   vim.list_extend(command, agent_command)
   local quoted = {}
   for _, part in ipairs(command) do quoted[#quoted + 1] = vim.fn.shellescape(part) end
-  local result = tmux { 'new-window', '-d', '-t', item.name, '-n', window, '-c', item.path,
-    table.concat(quoted, ' ') }
+  local result = tmux { 'new-session', '-d', '-P', '-F', '#{session_id}', '-s', agent_session,
+    '-n', window, '-c', item.path, 'sleep 3600' }
   assert(result.code == 0, result.stderr)
-  result = tmux { 'set-option', '-w', '-t', item.name .. ':' .. window, '@workspace_agent_id', agent_id }
-  assert(result.code == 0, result.stderr)
-  result = tmux { 'select-window', '-t', item.name .. ':' .. window }
-  assert(result.code == 0, result.stderr)
+  local session_id = vim.trim(result.stdout or '')
+  assert(session_id:match('^%$%d+$'), 'tmux did not report the agent session ID')
+  local ok, err = pcall(function()
+    for _, args in ipairs {
+      { 'set-option', '-t', session_id, '@workspace_path', item.path },
+      { 'set-option', '-t', session_id, '@workspace_id', item.id },
+      { 'set-option', '-t', session_id, '@workspace_agent_owner', agent_id },
+      { 'set-option', '-w', '-t', session_id .. ':' .. window, '@workspace_agent_id', agent_id },
+    } do
+      local tagged = tmux(args)
+      assert(tagged.code == 0, tagged.stderr)
+    end
+    local root = tmux { 'display-message', '-p', '-t', session_id .. ':' .. window, '#{pane_id}' }
+    assert(root.code == 0 and vim.trim(root.stdout or ''):match('^%%%d+$'), root.stderr)
+    local pane = vim.trim(root.stdout)
+    local tagged = tmux { 'set-option', '-p', '-t', pane, '@workspace_agent_root', '1' }
+    assert(tagged.code == 0, tagged.stderr)
+    local started = tmux { 'respawn-pane', '-k', '-c', item.path, '-t', pane, table.concat(quoted, ' ') }
+    assert(started.code == 0, started.stderr)
+  end)
+  if not ok then
+    tmux { 'kill-session', '-t', session_id }
+    error(err)
+  end
   return agent_id
 end
 
