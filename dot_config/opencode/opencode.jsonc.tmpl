@@ -1,7 +1,9 @@
 {{- $opencodeProviderMetal := get . "opencode_provider_metal" | default false -}}
 {{- $opencodeProviderOllama := get . "opencode_provider_ollama" | default false -}}
+{{- $opencodeProviderOllamaRemote := get . "opencode_provider_ollama_remote" | default false -}}
 {{- $opencodeProviderOpenai := get . "opencode_provider_openai" | default false -}}
 {{- $opencodeOllamaHost := get . "opencode_ollama_host" | default "" -}}
+{{- $opencodeOllamaRemoteHost := get . "opencode_ollama_remote_host" | default "" -}}
 {{- $opencodeMetalHost := get . "opencode_metal_host" | default "" -}}
 {{- $mcpServers := get . "mcp_servers" | default (get . "opencode_mcp_servers") | default (list) -}}
 {{- define "openaiCompatibleProvider" }}
@@ -28,6 +30,10 @@
     "ollama"
 {{- $enabledProviderComma = true -}}
 {{- end }}
+{{- if $opencodeProviderOllamaRemote }}{{ if $enabledProviderComma }},{{ end }}
+    "ollama-remote"
+{{- $enabledProviderComma = true -}}
+{{- end }}
 {{- if $opencodeProviderMetal }}{{ if $enabledProviderComma }},{{ end }}
     "metal"
 {{- $enabledProviderComma = true -}}
@@ -52,6 +58,11 @@
 {{- if $opencodeProviderOllama }}
 {{- $models := dict "gemma4:e4b" (dict "name" "Gemma 4 [e4b]" "limit" (dict "context" 131072 "output" 2048)) -}}
 {{- template "openaiCompatibleProvider" (dict "id" "ollama" "name" "Ollama" "baseURL" $opencodeOllamaHost "models" $models) }}
+{{- $providerComma = true -}}
+{{- end }}
+{{- if $opencodeProviderOllamaRemote }}{{ if $providerComma }},{{ end }}
+{{- $models := dict "gemma4:e4b" (dict "name" "Gemma 4 [e4b]" "limit" (dict "context" 131072 "output" 2048)) -}}
+{{- template "openaiCompatibleProvider" (dict "id" "ollama-remote" "name" "Ollama Remote" "baseURL" $opencodeOllamaRemoteHost "models" $models) }}
 {{- $providerComma = true -}}
 {{- end }}
 {{- if $opencodeProviderMetal }}{{ if $providerComma }},{{ end }}

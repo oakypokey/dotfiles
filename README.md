@@ -21,7 +21,7 @@ Template files ending in `.tmpl` are rendered by `chezmoi` before being written.
 
 - `.chezmoi.toml.tmpl` prompts once for `name` and `email`
 - `dot_gitconfig.tmpl` uses those values to fill in the Git user configuration
-- `dot_config/opencode/opencode.jsonc.tmpl` uses a prompted `opencode_host` value for local provider URLs
+- `dot_config/opencode/opencode.jsonc.tmpl` uses separate prompted URLs for the local `ollama` and optional `ollama-remote` providers
 
 That means the committed files can stay reusable while machine- or user-specific values are injected at apply time.
 
@@ -75,4 +75,4 @@ On a new machine, initialize `chezmoi` with this repo and apply it:
 chezmoi init --apply <repo>
 ```
 
-During the first apply, `chezmoi` will prompt for the values defined in `.chezmoi.toml.tmpl`, including the OpenCode host/IP used by the local provider base URLs.
+During the first apply, `chezmoi` will prompt for the values defined in `.chezmoi.toml.tmpl`. Enable the remote Ollama provider to enter its base URL (for example, `http://server:11434/v1`) independently of the local Ollama URL.
