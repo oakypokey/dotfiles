@@ -10,6 +10,7 @@
 {{- end -}}
 {{- $giteaHost := promptStringOnce . "gitea_host" "Gitea host URL" "https://cryptic.spren" -}}
 {{- $opencodeProviderOllama := promptBoolOnce . "opencode_provider_ollama" "Include OpenCode Ollama provider" true -}}
+{{- $opencodeProviderOllamaRemote := promptBoolOnce . "opencode_provider_ollama_remote" "Include OpenCode remote Ollama provider" false -}}
 {{- $opencodeProviderMetal := promptBoolOnce . "opencode_provider_metal" "Include OpenCode Metal provider" true -}}
 {{- $opencodeProviderOpenai := promptBoolOnce . "opencode_provider_openai" "Include OpenCode OpenAI provider" true -}}
 {{- $opencodeOllamaHostDefault := "http://localhost:11434/v1" -}}
@@ -20,6 +21,10 @@
 {{- $opencodeOllamaHost := "" -}}
 {{- if $opencodeProviderOllama -}}
 {{- $opencodeOllamaHost = promptStringOnce . "opencode_ollama_host" "OpenCode Ollama base URL" $opencodeOllamaHostDefault -}}
+{{- end -}}
+{{- $opencodeOllamaRemoteHost := "" -}}
+{{- if $opencodeProviderOllamaRemote -}}
+{{- $opencodeOllamaRemoteHost = promptStringOnce . "opencode_ollama_remote_host" "OpenCode remote Ollama base URL" -}}
 {{- end -}}
 {{- $opencodeMetalHost := "" -}}
 {{- if $opencodeProviderMetal -}}
@@ -45,7 +50,9 @@
     mcp_servers = {{ $mcpServers | toToml }}
     opencode_metal_host = {{ $opencodeMetalHost | quote }}
     opencode_ollama_host = {{ $opencodeOllamaHost | quote }}
+    opencode_ollama_remote_host = {{ $opencodeOllamaRemoteHost | quote }}
     opencode_provider_metal = {{ $opencodeProviderMetal }}
     opencode_provider_ollama = {{ $opencodeProviderOllama }}
+    opencode_provider_ollama_remote = {{ $opencodeProviderOllamaRemote }}
     opencode_provider_openai = {{ $opencodeProviderOpenai }}
     user_bin = {{ printf "%s/Bin" $homeDir | quote }}
